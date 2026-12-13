@@ -66,3 +66,65 @@ class WeatherReportTest(unittest.IsolatedAsyncioTestCase):
         weather = msg["data"]["cards"]["items"][0]["card"]["weather"]
         self.assertEqual(weather["attributionUrl"], "https://open-meteo.com/")
         self.assertEqual(weather["current"], {"conditionCode": "Clear", "temperatureC": 0, "daylight": False})
+
+    async def test_missing_both_daily_bounds_keeps_observation_and_rain(self):
+        data = forecast()
+        data["current"].update(temperature_2m=9, weather_code=3)
+        data["daily"]["time"] = ["2026-12-13"]
+        del data["daily"]["temperature_2m_min"], data["daily"]["temperature_2m_max"]
+        text, msg = await run_report(data)
+        self.assertEqual(msg["kind"], "openmuse.weather_summary")
+        for value in (text, msg["data"]["content"]):
+            self.assertNotIn("0–0°C", value)
+            self.assertIn("现在 9°C", value)
+            self.assertIn("高低温暂无数据", value)
+            self.assertIn("12:00 11°C", value)
+            self.assertIn("预计降水 0 毫米", value)
+
+    async def test_null_min_and_short_columns_do_not_shift_tomorrow(self):
+        data = forecast()
+        data["current"].update(temperature_2m=9, weather_code=3)
+        for lows in ([7, None], [7]):
+            with self.subTest(lows=lows):
+                data["daily"]["temperature_2m_min"] = lows
+                text, msg = await run_report(data, 1)
+                for value in (text, msg["data"]["content"]):
+                    self.assertIn("2026-12-14", value)
+                    self.assertIn("最高 10°C，最低温暂无数据", value)
+                    self.assertIn("预计小雨", value)
+                    self.assertNotIn("7–10°C", value)
+
+    async def test_incomplete_hour_rows_keep_day_and_independent_probabilities(self):
+        data = forecast()
+        data["current"].update(temperature_2m=9, weather_code=3)
+        del data["hourly"]["temperature_2m"]
+        text, msg = await run_report(data, 1)
+        weather = msg["data"]["cards"]["items"][0]["card"]["weather"]
+        self.assertEqual(weather["hours"], [])
+        self.assertEqual(weather["dateDay"], "2026-12-14")
+        for value in (text, msg["data"]["content"]):
+            self.assertIn("5–10°C", value)
+            self.assertIn("6–12时最高降水概率80%", value)
+            self.assertIn("逐小时明细不完整", value)
+
+    async def test_zero_and_valid_later_rows_are_not_dropped(self):
+        data = forecast()
+        data["current"].update(temperature_2m=0, weather_code=0)
+        data["hourly"]["temperature_2m"] = [None, 0]
+        data["daily"]["temperature_2m_min"] = [None, 0]
+        data["daily"]["temperature_2m_max"] = [10, 0]
+        data["daily"]["sunrise"] = [None]
+        data["daily"]["sunset"] = None
+        text, msg = await run_report(data, 1)
+        weather = msg["data"]["cards"]["items"][0]["card"]["weather"]
+        self.assertIn("2026-12-14，0–0°C", text)
+        self.assertEqual(weather["hours"][0]["temperatureC"], 0)
+        self.assertEqual(weather["hours"][0]["startMs"] - weather["days"][0]["startMs"], 9 * 3600000)
+
+    async def test_empty_forecast_is_not_a_zero_forecast(self):
+        data = forecast()
+        data["daily"] = {"time": ["2026-12-13"]}
+        data["hourly"] = None
+        text, msg = await run_report(data)
+        self.assertIn("当日预报暂无数据", text)
+        self.assertNotIn("0°C", msg["data"]["content"])
