@@ -76,15 +76,60 @@ final class Whale: NSView {
         NSMenu.popUpContextMenu(menu,with:event,for:self)
     }
     // Smooth changes of pose independently of the phase of the swimming cycle.
-    var tilt = 0.0, rise = 0.0, gaze = 0.0, turn = 0.0, flap = 0.0, effort = 0.0
+    var tilt = 0.0, rise = 0.0, gaze = 0.0, flap = 0.0, effort = 0.0
     var stroke = 0.0, previous = 0.0, focus = 0.0, done = 0.0, waiting = 0.0
     var blocked = 0.0, bounce = 0.0, velocity = 0.0
     var previousMode = "idle"
     var entered = 0.0, celebration = 0.0, glide = 1.0
     var still: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    // The eyes lead the skull. The dorsal ridge and tail follow with increasing lag.
+    struct Joint {
+        var x: Double
+        var speed = 0.0
+        mutating func approach(_ target: Double, _ rate: Double, _ dt: Double, snap: Bool) {
+            if snap { x = target; speed = 0; return }
+            let count = max(1, Int(ceil(dt*120)))
+            let h = dt/Double(count)
+            for _ in 0..<count {
+                speed += ((target-x)*rate*rate - 1.66*rate*speed)*h
+                x += speed*h
+            }
+        }
+    }
+    var eyes = Joint(x:0.84), head = Joint(x:0.84), spine = Joint(x:0.84), tail = Joint(x:0.84)
+    var neck = Joint(x:0), hip = Joint(x:0), tip = Joint(x:0)
+    var glance = 0.84, glanceAt = 2.0, pitch = 0.0, smile = 0.0
+    func steer(_ pointer: NSPoint, dt: Double, age: Double) {
+        let distance = hypot(pointer.x,pointer.y)
+        let attention = still ? 0 : min(1,max(0,(275-distance)/150))
+        if t > glanceAt {
+            glanceAt = t + Double.random(in:3.2...6.0)
+            glance = Double.random(in:0.43...0.97)
+        }
+        let scan = still ? 0 : sin(age*2.1)
+        var target = still ? 0.84 : glance
+        if activity.mode == "working" { target = 0.77 + 0.17*scan }
+        if activity.mode == "thinking" { target = -0.47 + 0.20*scan }
+        if activity.mode == "waiting" { target = 0.06 + 0.14*scan }
+        if activity.mode == "blocked" { target = -0.23 }
+        if activity.mode == "done" { target = 0.12 + 0.52*scan*exp(-age*1.5) }
+        target += (tanh(pointer.x/76)-target)*attention
+        eyes.approach(target,25,dt,snap:still)
+        head.approach(eyes.x,16,dt,snap:still)
+        spine.approach(head.x,12,dt,snap:still)
+        tail.approach(spine.x,10,dt,snap:still)
+        let breath = still ? 0 : sin(stroke)
+        let power = 4 + effort*glide*15 + celebration*14
+        neck.approach(breath*power,21,dt,snap:still)
+        hip.approach(neck.x,14,dt,snap:still)
+        tip.approach(hip.x,10,dt,snap:still)
+        let look = -tanh(pointer.y/72)*attention
+        pitch += (look*13 - pitch)*(1-exp(-dt*12))
+        smile += (done-smile)*(1-exp(-dt*14))
+    }
     func tick() {
         t = ProcessInfo.processInfo.systemUptime - start
-        let dt = min(0.1,t-previous)
+        let dt = max(0,min(0.1,t-previous))
         previous = t
         hover = window.map { $0.frame.contains(NSEvent.mouseLocation) } ?? false
         if t > nextBlink {
@@ -119,26 +164,64 @@ final class Whale: NSView {
         let wave = still ? 0 : sin(stroke)
         let lift = still ? 0 : sin(stroke-1.1)
         let look = hover && !still ? 1.0 : 0
-        follow(&turn,min(1,0.12+blocked*0.72+waiting*0.88+look*0.82+focus*0.23+done*0.56))
         follow(&tilt,12*blocked-18*focus+16*effort-10*waiting-7*look+wave*(2+effort*glide*6+celebration*15))
         follow(&rise,6*blocked+lift*(2+effort*glide*3+celebration*6)-look*3)
         follow(&gaze,8*blocked-13*focus+5*effort-3*look)
         follow(&flap,-0.6*blocked+waiting*0.95+focus*0.24+done*0.6+wave*(0.09+0.55*effort*glide+0.38*celebration))
+        let frame = window?.frame ?? .zero
+        let mouse = NSEvent.mouseLocation
+        steer(NSPoint(x:mouse.x-frame.midX,y:mouse.y-frame.midY),dt:dt,age:age)
         needsDisplay = true
     }
     override func draw(_ dirtyRect:NSRect) {
         let ctx = NSGraphicsContext.current!.cgContext
+        let yaw = min(1,max(-1,head.x))
+        let side = abs(yaw)
+        let rear = min(1,abs(tail.x))
+        let bend = (hip.x-tip.x)*2.3
+        let sweep = tip.x*1.3 - 32*effort - 12*waiting + bend
         let phase = still ? 0 : sin(stroke)
-        let sweep = phase*(8+20*effort*glide) - 36*effort - 18*waiting
-        let sx = 0.401 * (1+0.055*effort-0.10*turn)
         ctx.saveGState()
         ctx.translateBy(x:bounds.midX,y:bounds.midY+rise+bounce)
-        ctx.rotate(by:tilt * .pi/180)
-        ctx.scaleBy(x:sx,y:0.401*(1-0.23*blocked-bounce*0.009-0.11*effort+0.03*phase))
-        ctx.translateBy(x:-130-13*turn,y:-107.5)
-        let ink = NSColor(calibratedRed:0.215,green:0.247,blue:0.278,alpha:1)
+        ctx.rotate(by:(tilt*0.5*yaw + neck.x*0.27 + pitch*0.45*yaw) * .pi/180)
+        let squash = 1-0.2*blocked-bounce*0.009-0.10*effort+0.017*phase
+        ctx.scaleBy(x:0.397*(2-squash),y:0.397*squash)
+        ctx.translateBy(x:-130,y:-108)
+        let ink = NSColor(calibratedRed:0.22,green:0.25,blue:0.28,alpha:1)
         let ivory = NSColor(calibratedRed:1,green:0.959,blue:0.895,alpha:1)
         let finInk = NSColor(calibratedRed:0.155,green:0.184,blue:0.211,alpha:1)
+        // The tail and dorsal fin pass behind the head while turning through front view.
+        let cx = 130 + 37*yaw
+        let cy = 125 + neck.x*0.28 + pitch*0.27
+        let tailX = 130 - 113*tail.x
+        let tailY = 171 + sweep*rear + 9*rear
+        let peduncle = NSBezierPath()
+        peduncle.move(to:.init(x:cx,y:cy-72))
+        peduncle.curve(to:.init(x:tailX,y:tailY-6),
+            controlPoint1:.init(x:cx-65*tail.x,y:cy-77+hip.x),
+            controlPoint2:.init(x:tailX+23*tail.x,y:tailY-56))
+        peduncle.curve(to:.init(x:tailX+9*tail.x,y:tailY),
+            controlPoint1:.init(x:tailX-4*tail.x,y:tailY+2),
+            controlPoint2:.init(x:tailX+2*tail.x,y:tailY+4))
+        peduncle.curve(to:.init(x:cx,y:cy+68),
+            controlPoint1:.init(x:tailX+45*tail.x,y:tailY-20),
+            controlPoint2:.init(x:cx-64*tail.x,y:cy+80+hip.x))
+        ink.setFill()
+        peduncle.fill()
+        let dorsal = NSBezierPath()
+        let lean = min(1,max(-1,spine.x))
+        let ridge = 130 + 4*lean
+        let peak = 130 - 50*lean + hip.x*0.24
+        let width = 31 + 12*abs(lean)
+        dorsal.move(to:.init(x:ridge-width,y:94))
+        dorsal.curve(to:.init(x:peak,y:16+hip.x*0.24),
+            controlPoint1:.init(x:ridge-width+11*lean,y:43),
+            controlPoint2:.init(x:peak-18+8*lean,y:17+12*lean))
+        dorsal.curve(to:.init(x:ridge+width,y:94),
+            controlPoint1:.init(x:peak+18+8*lean,y:17-12*lean),
+            controlPoint2:.init(x:ridge+width+11*lean,y:43))
+        dorsal.close()
+        dorsal.fill()
         func flipper(_ x:Double,_ y:Double,_ rotation:Double,_ length:Double) {
             ctx.saveGState()
             ctx.translateBy(x:x,y:y)
@@ -152,61 +235,67 @@ final class Whale: NSView {
             fin.fill()
             ctx.restoreGState()
         }
-        flipper(185+41*turn,149,-0.4-flap,42+turn*13)
-        let tail = 18+39*turn
-        let back = NSBezierPath()
-        back.move(to:.init(x:tail,y:174+sweep))
-        func curve(_ a:Double,_ b:Double,_ c:Double,_ d:Double,_ x:Double,_ y:Double) {
-            back.curve(to:.init(x:x,y:y),controlPoint1:.init(x:a,y:b),controlPoint2:.init(x:c,y:d))
+        func swimFin(_ sign:Double, foreground: Bool = false) {
+            let depth = sign*yaw
+            let reach = 49 - depth*23
+            let hinge = cx + sign*(72-27*side) - 12*yaw
+            let angle = 0.84 + flap*0.75 + 0.22*depth - effort*0.31
+            let visibility = foreground ? max(0,1-max(0,depth)*2.4) : 1
+            guard visibility > 0 else { return }
+            ctx.saveGState()
+            ctx.translateBy(x:hinge,y:cy+24+hip.x*0.2)
+            ctx.scaleBy(x:visibility,y:visibility)
+            flipper(0,0,-sign*angle,reach)
+            ctx.restoreGState()
         }
-        curve(tail+16,127+sweep,60+22*turn,83,99+28*turn,66)
-        curve(99+28*turn,46,90+41*turn,37,81+53*turn,28)
-        curve(68+55*turn,9,125+30*turn,7,168+10*turn,50)
-        curve(221,51,261,103,240,149)
-        curve(216,197,160,215,113,200)
-        curve(83,190,tail+37,165+sweep,tail+6,181+sweep)
-        curve(tail+1,184+sweep,tail-3,182+sweep,tail,174+sweep)
-        back.close()
+        swimFin(-1)
+        swimFin(1)
+        let rx = 88-6*side
+        let ry = 77-3*effort
+        let back = NSBezierPath(ovalIn:NSRect(x:cx-rx,y:cy-ry,width:2*rx,height:2*ry))
         ink.setFill()
         back.fill()
         ctx.saveGState()
         back.addClip()
         let belly = NSBezierPath()
-        belly.move(to:.init(x:tail+5,y:183+sweep))
-        belly.curve(to:.init(x:166,y:143),controlPoint1:.init(x:69+32*turn,y:136+sweep),controlPoint2:.init(x:117,y:121+phase*3))
-        belly.curve(to:.init(x:245,y:145),controlPoint1:.init(x:197,y:158),controlPoint2:.init(x:218,y:164-20*turn))
-        belly.line(to:.init(x:250,y:219))
-        belly.line(to:.init(x:10,y:219))
+        let line = cy+19+pitch*0.46+gaze*0.45
+        belly.move(to:.init(x:cx-rx-2,y:line+4-14*yaw))
+        belly.curve(to:.init(x:cx+rx+2,y:line+4+14*yaw),
+            controlPoint1:.init(x:cx-31,y:line-21-12*yaw),
+            controlPoint2:.init(x:cx+31,y:line-21+12*yaw))
+        belly.line(to:.init(x:cx+rx+2,y:cy+ry+2))
+        belly.line(to:.init(x:cx-rx-2,y:cy+ry+2))
         belly.close()
         ivory.setFill()
         belly.fill()
-        ctx.restoreGState()
-        flipper(111-14*turn,153,0.87+flap-0.49*effort,53+turn*5)
         let elapsed = t-blink
-        let lid = still || elapsed>0.26 ? 1 : max(0.1,1-pow(sin(elapsed * .pi / 0.26),2))
-        let tracking = (NSEvent.mouseLocation.x - (window?.frame.midX ?? 0))/80
-        let dart = tanh(4*sin(stroke*0.77))*effort*5
-        let dx = still ? 0 : min(5,max(-5,tracking)) + gaze*0.4 + dart
-        for side in [-1.0,1.0] {
-            let x = 203.25-46*turn+side*(15.75+9*turn)+dx
+        let lid = still || elapsed>0.24 ? 1 : max(0.09,1-pow(sin(elapsed * .pi / 0.24),2))
+        let dart = still ? 0 : tanh(4*sin(stroke*0.77))*effort*4
+        // Project the two eyes along a shared curved facial surface.
+        for sign in [-1.0,1.0] {
+            let azimuth = asin(0.67*yaw) + sign*0.315
+            let x = cx + 72*sin(azimuth) + (eyes.x-yaw)*10 + dart
+            let y = cy-20+gaze+pitch+sign*yaw*2
             ctx.saveGState()
-            ctx.translateBy(x:x,y:110+gaze)
-            ctx.rotate(by:-side*effort*0.44)
-            NSColor.white.setFill()
-            if done>0.5 {
-                let smile = NSBezierPath()
-                smile.move(to:.init(x:-9,y:4))
-                smile.curve(to:.init(x:9,y:4),controlPoint1:.init(x:-6,y:-11),controlPoint2:.init(x:6,y:-11))
-                smile.lineWidth = 7
-                smile.lineCapStyle = .round
-                NSColor.white.setStroke()
-                smile.stroke()
-            } else {
-                let height = (29-21*blocked+waiting*7-effort*10+focus*side*6)*lid
-                NSBezierPath(roundedRect:NSRect(x:-6.8,y:-height/2,width:13.6,height:height),xRadius:7,yRadius:7).fill()
-            }
+            ctx.translateBy(x:x,y:y)
+            ctx.rotate(by:-sign*effort*0.38)
+            ctx.scaleBy(x:0.45+0.55*cos(azimuth),y:lid)
+            let h = (16-14*blocked+waiting*5-effort*8+focus*sign*5)*(1-smile)
+            let eye = NSBezierPath()
+            eye.move(to:NSPoint(x:-9*smile,y:h/2+4*smile))
+            eye.curve(to:NSPoint(x:9*smile,y:-h/2+4*smile),
+                controlPoint1:NSPoint(x:-7*smile,y:h/4-11*smile),
+                controlPoint2:NSPoint(x:7*smile,y:-h/4-11*smile))
+            eye.lineWidth = 14-7*smile-7*blocked
+            eye.lineCapStyle = .round
+            NSColor.white.setStroke()
+            eye.stroke()
             ctx.restoreGState()
         }
+        ctx.restoreGState()
+        // Foreshorten the visible root while its outer tip passes behind the body.
+        swimFin(-1, foreground:true)
+        swimFin(1, foreground:true)
         ctx.restoreGState()
     }
 }
