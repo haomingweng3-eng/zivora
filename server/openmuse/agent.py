@@ -47,7 +47,7 @@ from openmuse.watch_tools import watch_page, check_watch, describe_change
 from openmuse.db import User
 from openmuse.document_tools import read_document, save_csv, save_document, edit_saved_page, inspect_csv, publish_data_app
 from openmuse.files import guess_mime, save_upload
-from openmuse.nodes import online as node_online
+from openmuse.nodes import device_snapshot
 from openmuse.mcp_tools import mcp_toolsets
 from openmuse.mail_tools import test_mail_toolsets
 from openmuse.email_tools import draft_email, revise_email
@@ -1372,12 +1372,15 @@ async def instructions(ctx: Any) -> str:
         timezone=tz.key,
     )
     if user is not None:
-        if not state.settings.local and user.device_paired_at is None:
-            text += "\n工作电脑状态：这个账号还没连接工作电脑。需要电脑时，提示用户从「我的 → 工作电脑」连接，勿尝试浏览器或宣称已开始查。"
-        elif node_online(user):
-            text += "\n工作电脑状态：已连接。网页超时或报错时，根据实际返回说明。"
-        else:
-            text += "\n工作电脑状态：已配对，暂未连通。只在任务确实需要电脑时说明连接中断。"
+        device = await device_snapshot(user)
+        source = {"local": "服务所在电脑", "lima": "本地虚拟机", "paired": "配对设备", "cloud": "配置的云端设备"}[device["target"]]
+        connection = {"unpaired": "尚未配对", "offline": "离线", "paused": "已暂停", "online": "在线"}[device["connection"]]
+        labels = {"workspace": "工作区", "screen": "桌面", "browser": "浏览器"}
+        available = "、".join(labels[key] for key, enabled in device["capabilities"].items() if enabled)
+        text += (
+            f"\n工作电脑：{source}，{connection}。当前声明可用：{available or '无'}。"
+            "只在相关时说明限制。不要假设设备之间共享文件或登录态，操作是否成功以工具实际返回为准。"
+        )
     if bot:
         if state.db.delegation_for_chat(ctx.root_id):
             text += "\nThis delegated task uses an isolated workspace. Use authorized references or public sources."

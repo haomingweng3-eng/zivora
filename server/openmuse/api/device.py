@@ -13,7 +13,7 @@ from work_agent_sdk import Device
 from openmuse.api.account import device_summary
 from openmuse.auth import CurrentUser
 from openmuse.db import User
-from openmuse.nodes import node_of
+from openmuse.nodes import device_snapshot
 from openmuse.state import app_state
 
 router = APIRouter()
@@ -37,29 +37,7 @@ async def nodes(websocket: WebSocket):
 
 @router.get("/api/device")
 async def get_device(user: User = CurrentUser):
-    runner = app_state().runner
-    assert runner is not None
-    if app_state().settings.local:
-        status = _local_status()
-    else:
-        status = (await runner.nodes.status()).get(node_of(user)) or {"online": False}
-    info = {key: status.get(key) for key in ("online", "os", "screen", "browser", "paused", "last_seen")}
-    workspace = status.get("workspace") or {}
-    info["workspace_roots"] = workspace.get("roots") if isinstance(workspace, dict) else None
-    settings = app_state().settings
-    workspace = f"{settings.workspace_path}/{user.device}" if settings.local else settings.workspace_path
-    return {**device_summary(user), "info": info, "workspace": workspace}
-
-
-def _local_status() -> dict:
-    import os
-    import sys
-
-    from work_agent_sdk.host.browser import find_executable
-
-    screen = sys.platform == "darwin" or bool(os.environ.get("DISPLAY"))
-    system = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")
-    return {"online": True, "os": system, "screen": screen, "browser": find_executable() is not None}
+    return {**device_summary(user), **await device_snapshot(user)}
 
 
 CODE_TTL = 600
@@ -155,21 +133,17 @@ async def computer_state(user: User = CurrentUser):
     - closed：用户关掉了电脑能力（`Bot 的电脑视图已关闭`）
     - suspended：空闲休眠（`Bot 的电脑休眠时已暂停`）
     """
-    state = app_state()
     settings = user.settings or {}
     from openmuse.scoped_settings import PERSONAL, scoped
 
     enabled = scoped(settings, PERSONAL, "computer", True)
-    from openmuse.nodes import online as device_online
-
-    try:
-        connected = bool(device_online(user))
-    except Exception:  # noqa: BLE001 - runner 未就绪时按不可用处理
-        connected = False
     if not enabled:
         return {"state": "closed", "label": "Bot 的电脑视图已关闭"}
-    if not connected:
-        return {"state": "unavailable", "label": "Bot 的电脑视图不可用"}
-    if scoped(settings, PERSONAL, "computer_suspended", False):
-        return {"state": "suspended", "label": "Bot 的电脑休眠时已暂停"}
+    snapshot = await device_snapshot(user)
+    if snapshot["connection"] == "paused" or scoped(settings, PERSONAL, "computer_suspended", False):
+        return {"state": "suspended", "label": "工作电脑已暂停"}
+    if not snapshot["online"]:
+        return {"state": "unavailable", "label": "工作电脑尚未配对" if snapshot["connection"] == "unpaired" else "工作电脑离线"}
+    if not (snapshot["capabilities"]["browser"] or snapshot["capabilities"]["screen"]):
+        return {"state": "unavailable", "label": "工作电脑在线，画面不可用"}
     return {"state": "ready", "label": "Bot 的电脑已连接"}

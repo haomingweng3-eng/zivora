@@ -178,3 +178,28 @@
 .zivora-handoff form button:first-child *{color:#151718!important;font-weight:500}
 .zivora-handoff form button:last-child *{color:#aaa!important}
 .zivora-handoff form button:hover{filter:brightness(.88)}
+
+/* The tide follows the composer, without covering the editor or receiving clicks. */
+.zivora-tide:not([hidden]) {
+  display:flex; align-items:center; gap:6px; min-inline-size:0;
+  padding-inline:18px; block-size:28px; pointer-events:none; user-select:none;
+  color:light-dark(#216a68,#9bd6cd); font:500 12px/1.4 system-ui;
+}
+.zivora-tide::before {
+  content:""; inline-size:64px; block-size:10px; flex:none;
+  background:linear-gradient(90deg,transparent,currentColor 28% 74%,transparent);
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 10'%3E%3Cpath d='M0 5H10C17 5 18 1.5 24 1.5S33 8.5 40 8.5S49 5 55 5H64' fill='none' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E") center/contain no-repeat;
+}
+.zivora-tide > span:empty {display:none}
+.zivora-tide > span:last-child {font-variant-numeric:tabular-nums}
+.zivora-tide[data-mode=waiting] {color:light-dark(#925022,#ffc69b)}
+.zivora-tide[data-mode=working] {block-size:0; position:relative; z-index:1}
+.zivora-tide[data-mode=working]::before {margin-block-end:5px}
+@media(prefers-reduced-motion:no-preference) {
+  .zivora-tide:not([hidden])::before {animation:zivora-swell .8s ease-out both}
+  @keyframes zivora-swell {
+    from {transform:translateX(-6px) scaleY(.15); opacity:.25}
+    55% {transform:translateX(2px) scaleY(1.18)}
+    to {transform:none; opacity:1}
+  }
+}

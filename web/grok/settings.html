@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>设置</title>
 <style>
   html,body{margin:0;min-height:100%;background:#1c1c1c;color:#f5f5f5;font:14px/1.6 system-ui}
@@ -18,12 +19,27 @@
   .tag[data-s=unavailable]{background:rgba(255,92,92,.18);color:#ff8080}
   .tag[data-s=suspended]{background:rgba(232,193,74,.18);color:#e8c14a}
   .muted{color:rgba(255,255,255,.4);font-size:12px}
+  #device-header{display:flex;align-items:center;justify-content:space-between}
+  #device-header h2{margin:0}
+  #device-refresh{border:0;background:transparent;cursor:pointer;color:#97c9ff;font:inherit;font-size:12px;padding:6px}
+  #device-refresh:disabled{color:#aaa}
+  #computer{color:inherit}
+  #computer .row{align-items:center;gap:14px}
+  #computer details{margin-top:10px;font-size:12px;color:#aaa}
+  #computer summary{cursor:pointer;padding:4px 0}
+  #computer code{display:block;padding:6px 0;overflow-wrap:anywhere;color:#ddd}
+  #computer p{max-width:50em;margin:5px 0}
+  #computer .tag[data-s=online]{color:#80dfbf;background:#244437}
+  #computer .tag[data-s=paused]{color:#f3cf86;background:#493c24}
 </style>
 </head>
 <body>
 <header><h1>设置</h1></header>
 <main>
-  <section><h2>工作电脑</h2><div id="computer" class="muted">读取中…</div></section>
+  <section>
+    <div id="device-header"><h2>工作电脑</h2><button type="button" id="device-refresh" disabled>刷新状态</button></div>
+    <div id="computer" class="muted" aria-live="polite">读取中…</div>
+  </section>
   <section><h2>用量</h2><div id="usage" class="muted">读取中…</div></section>
   <section><h2>通知</h2><div id="notify" class="muted">读取中…</div></section>
   <section><h2>团队</h2><div id="teams" class="muted">读取中…</div></section>
@@ -51,14 +67,57 @@
   const get = async (u) => { try { const r = await fetch(u, { headers: H() }); return r.ok ? await r.json() : null; } catch { return null; } };
   const row = (k, v) => `<div class="row"><span class="k">${k}</span><span class="v">${v}</span></div>`;
 
+  const deviceBox = document.getElementById('computer');
+  const refresh = document.getElementById('device-refresh');
+  function showDevice(device) {
+    if (!device?.capabilities) {
+      deviceBox.textContent = '暂时读不到设备状态，请刷新重试。';
+      return;
+    }
+    const labels = {local:'服务所在电脑', lima:'本地虚拟机 · Lima', cloud:'云端设备', paired:'配对设备'};
+    const state = {online:'在线', offline:'离线', unpaired:'尚未配对', paused:'已暂停'};
+    const detailOpen = deviceBox.querySelector('details')?.open;
+    deviceBox.replaceChildren();
+    const line = (name, value, badge = false) => {
+      const item = document.createElement('div');
+      item.className = 'row';
+      const key = document.createElement('span'), status = document.createElement('span');
+      key.textContent = name; key.className = 'k';
+      status.textContent = value;
+      if (badge) { status.className = 'tag'; status.dataset.s = device.connection; }
+      item.append(key, status);
+      deviceBox.append(item);
+    };
+    line(labels[device.target] || '工作电脑', state[device.connection] || '状态未知', true);
+    const names = {browser:'浏览器', workspace:'工作区', screen:'桌面'};
+    const ready = Object.keys(names).filter(k => device.capabilities[k]).map(k => names[k]);
+    if (device.connection === 'online') line('已开放', ready.join('、') || '暂无可用能力');
+    const details = document.createElement('details');
+    details.open = !!detailOpen;
+    const summary = document.createElement('summary'), path = document.createElement('code'), hint = document.createElement('p');
+    summary.textContent = '工作目录与访问范围';
+    path.textContent = device.workspace || '未配置工作目录';
+    hint.textContent = device.capabilities.workspace
+      ? '这是当前工作区的根目录。不同助手可使用独立子目录，其他设备上的文件不会自动同步。'
+      : '这是配置的目录，当前不可用。不会自动改用另一台电脑。';
+    details.append(summary, path, hint);
+    deviceBox.append(details);
+  }
+  async function refreshDevice() {
+    refresh.disabled = true;
+    try { showDevice(await get('/api/device')); }
+    finally { refresh.disabled = false; }
+  }
   (async () => {
     if (!(await ensure())) { document.querySelectorAll('.muted').forEach(e => e.textContent = '需要登录'); return; }
-    const [c, u, n, t, p, s] = await Promise.all([
-      get('/computer/state'), get('/api/usage'), get('/api/me/notifications'),
-      get('/api/teams'), get('/api/plugins'), get('/api/screen/state'),
+    refresh.onclick = refreshDevice;
+    void refreshDevice();
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && !refresh.disabled) void refreshDevice();
+    });
+    const [u, n, t, p, s] = await Promise.all([
+      get('/api/usage'), get('/api/me/notifications'), get('/api/teams'), get('/api/plugins'), get('/api/screen/state'),
     ]);
-    if (c) document.getElementById('computer').innerHTML =
-      row('状态', `<span class="tag" data-s="${c.state}">${c.label}</span>`);
     if (u) {
       const tot = u.totals || {};
       document.getElementById('usage').innerHTML =
@@ -93,7 +152,7 @@
     }
     // 当前作用域（个人/团队切换）
     const scopeBox = document.getElementById('scope');
-    const scopeState = n.scope || 'personal';
+    const scopeState = n?.scope || 'personal';
     scopeBox.innerHTML = `<div class="row"><span class="k">当前</span><span class="v">${scopeState}</span></div>`;
     if (team) {
       const btn = document.createElement('button');

@@ -34,6 +34,7 @@ export OPENMUSE_DEMO_EMAIL="${OPENMUSE_DEMO_EMAIL:-availability-probe@example.te
 export OPENMUSE_DATA_DIR="$DATA"
 export OPENMUSE_WEB_DIR="$WEB"
 export OPENMUSE_NODE="${OPENMUSE_NODE:-device}"
+export OPENMUSE_DEVICE_LOCATION=lima
 export OPENMUSE_FILES_ONLY="${OPENMUSE_FILES_ONLY:-false}"
 export OPENMUSE_DEVICE_WORKSPACE="${OPENMUSE_DEVICE_WORKSPACE:-/home/${USER}.guest/orca-workspace}"
 export OPENMUSE_SANDBOX_NETWORK="${OPENMUSE_SANDBOX_NETWORK:-pypi.org,files.pythonhosted.org,notion.com,www.notion.com,example.com,shanghaidisneyresort.com,www.shanghaidisneyresort.com}"

@@ -121,7 +121,7 @@ function appMetadata(row) {
   const brand = {trip:'trip','12306':'rail'}[row.id];
   const iconUrl = brand ? location.origin + '/connectors/' + brand + '.ico' : 'data:image/svg+xml,' + encodeURIComponent(svg);
   return {category: {productivity:'效率',communication:'通信',data:'数据',lifestyle:'出行'}[key],
-    categoryKeys:[{communication:'INBOX_AND_COLLABORATION',data:'DATA_ANALYTICS',lifestyle:'TRAVEL_AND_LIFESTYLE'}[key] ?? 'PRODUCTIVITY'], iconUrl, description:row.available === false ? '工作电脑离线 · ' + summary : summary};
+    categoryKeys:[{communication:'INBOX_AND_COLLABORATION',data:'DATA_ANALYTICS',lifestyle:'TRAVEL_AND_LIFESTYLE'}[key] ?? 'PRODUCTIVITY'], iconUrl, description:row.available === false ? '当前不可用 · ' + summary : summary};
 }
 
 async function nativeCatalog() {

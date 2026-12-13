@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from openmuse.api.common import open_session, own_chat
 from openmuse.auth import CurrentUser
 from openmuse.db import User
-from openmuse.nodes import online
+from openmuse.nodes import device_snapshot
 from openmuse.state import app_state
 
 router = APIRouter(prefix="/api")
@@ -551,11 +551,11 @@ async def list_apps(user: User = CurrentUser):
 
 @router.get("/connectors")
 async def connectors(user: User = CurrentUser):
+    capabilities = (await device_snapshot(user))["capabilities"]
     return {"connectors": [
         {"id": key, "name": name, "description": description,
          "enabled": bool(user.settings.get(key, True)),
-         "available": (online(user) and user.settings.get("browser", True)) if key == "mail"
-                      else online(user) if key in ("browser", "workspace") else True}
+         "available": capabilities.get("browser" if key == "mail" else key, True)}
         for key, (name, description) in CATALOG.items()
     ]}
 
@@ -568,7 +568,7 @@ async def toggle_connector(key: Connector, body: ConnectorSetting, user: User = 
 @router.post("/connectors/mail/{chat_id}/open")
 async def open_webmail(chat_id: str, user: User = CurrentUser):
     chat = own_chat(user, chat_id)
-    if not online(user) or not all(user.settings.get(key, True) for key in ("mail", "browser")):
+    if not user.settings.get("mail", True) or not (await device_snapshot(user))["capabilities"]["browser"]:
         raise HTTPException(409, "请先开启网页邮箱和工作电脑浏览器。")
     session = await open_session(chat)
     browser = await session.browser()

@@ -63,6 +63,8 @@ class Settings:
     thinking_format: str | None = None
     app_name: str = "语指事成"
     # MCP subprocesses run on the Mac runner, independently of Lima's workspace/SRT.
+    # Deployment description only; pairing and live capabilities remain authoritative.
+    device_location: str = "paired"
     mcp_memory: bool = False
     mcp_fetch: bool = False
     mcp_search: bool = False
@@ -132,6 +134,7 @@ def load_settings() -> Settings:
         timezone=os.environ.get("OPENMUSE_TIMEZONE", "Asia/Shanghai"),
         workspace_path=os.environ.get("OPENMUSE_DEVICE_WORKSPACE", "~/OpenMuse/workspace").rstrip("/"),
         node=_node(os.environ.get("OPENMUSE_NODE", "device")),
+        device_location=os.environ.get("OPENMUSE_DEVICE_LOCATION", "paired").strip().lower(),
         sandbox_network=_list("OPENMUSE_SANDBOX_NETWORK", "pypi.org,files.pythonhosted.org"),
         sandbox_deny_home=_bool("OPENMUSE_SANDBOX_DENY_HOME", True),
         browser_deny=_list("OPENMUSE_BROWSER_DENY", ""),

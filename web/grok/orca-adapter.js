@@ -420,6 +420,7 @@
   }
 
   function publishTranscript(current) {
+    if (watched === current) syncTide();
     const state = currentTranscript(current);
     publish('transcript', { type: 'snapshot', activeAgentId: current.agentId, entries: state.entries });
   }
@@ -621,8 +622,12 @@
   // 实时状态条：原版在 Bot 名字下方显示「正在四处点击 · 3 分钟」。
   // 渲染层自带的活动组件在我们的桥接数据下不显示，这里做一条等价的状态条。
   function trackWorker(current, message) {
-    if (message.kind === 'agent.result') current.workers.delete(message.data?.id);
-    if (message.job_id || (message.role === 'tool' && message.tool === 'delegate_to_bot' && !message.error)) {
+    if (message.kind === 'agent.result') {
+      // TaskResult serializes task_id; older captures use the model-facing id.
+      current.workers.delete(message.data?.task_id ?? message.data?.id);
+    }
+    if ((message.kind === 'agent.result' && current.ready) || message.job_id ||
+        (message.role === 'tool' && message.tool === 'delegate_to_bot' && !message.error)) {
       if (message.job_id) current.workers.delete(message.job_id);
       // Read the durable assignment, including late arrivals after parent settlement.
       clearTimeout(current.peerTimer);
@@ -652,6 +657,7 @@
     const { agentId, chatId } = current;
     try { current.source?.close(); } catch {}
     watched = null;
+    syncTide();
     setTimeout(() => { if (!watched) watch(agentId, chatId).catch(() => {}); }, 400);
   }
 
@@ -763,6 +769,8 @@
       if (!['thinking', 'working', 'streaming'].includes(current.phase))
         setActivity(current, 'thinking', mapActivity('thinking'));
     } else settleActivity(current, status.settlement ?? {state: status.activity});
+    // Counts can change without a phase transition or a new transcript.
+    syncTide();
   }
 
   async function reconcileActivity(current) {
@@ -811,7 +819,53 @@
     if (mark.dataset.seaState !== state) mark.dataset.seaState = state;
   }
 
+  // One quiet signal for the active conversation. Never echo tool text or form values.
+  const tideLabels = new Map([
+    ['AskUser', '等你回复'], ['Approval', '等你确认'], ['AskForm', '等你填写'], ['Takeover', '等你接管'],
+  ]);
+  function tideMode(current) {
+    if (current?.source?.readyState !== EventSource.OPEN ||
+        !['thinking', 'working', 'streaming', 'waiting'].includes(current.phase)) return '';
+    if (current.requests.size) return 'waiting';
+    if (current.workers.size) return 'background';
+    return current.phase === 'waiting' ? '' : 'working';
+  }
+
+  function syncTide(mode = tideMode(watched)) {
+    const dock = document.querySelector('main.sand-chat .sand-chat-input-dock');
+    if (!dock) return;
+    let line = dock.querySelector('.zivora-tide');
+    if (!mode) {
+      if (line && !line.hidden) line.hidden = true;
+      return;
+    }
+    if (!line) {
+      line = document.createElement('div');
+      line.className = 'zivora-tide';
+      const status = document.createElement('span');
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-atomic', 'true');
+      // Keep the changing count outside the live region to avoid announcing every completion.
+      line.append(status, document.createElement('span'));
+      dock.prepend(line);
+    }
+    const count = watched.requests.size || watched.workers.size;
+    let label = mode === 'background' ? '后台处理中' : '';
+    if (mode === 'waiting') {
+      const type = count === 1 ? watched.requests.values().next().value.type : null;
+      label = tideLabels.get(type) ?? '等你处理';
+    }
+    const extra = count > 1 ? '· ' + count + ' 项' : '';
+    if (line.dataset.mode !== mode) line.dataset.mode = mode;
+    if (line.firstChild.textContent !== label) line.firstChild.textContent = label;
+    if (line.lastChild.textContent !== extra) line.lastChild.textContent = extra;
+    if (line.hidden) line.hidden = false;
+  }
+
   function syncSidebarSleeping() {
+    const mode = tideMode(watched);
+    const face = mode === 'waiting' ? 'waiting' : mode ? 'working' : 'idle';
+    syncTide(mode);
     for (const request of watched?.requests.values() ?? []) {
       if (request.type !== 'Takeover' || request.data?.target !== 'browser') continue;
       const row = document.querySelector('[data-row-key^="' + CSS.escape(request.id) + '@"]');
@@ -833,7 +887,7 @@
       }
     }
     const identity = document.querySelector('.sand-chat-header__avatar .sand-agent-avatar');
-    oceanMark(identity, watched?.agentId, watched?.phase === 'waiting' ? 'waiting' : watched?.live?.isRunning ? 'working' : 'idle');
+    oceanMark(identity, watched?.agentId, face);
     for (const button of document.querySelectorAll('[data-shell-region="sidebar"] button[aria-label], nav button[aria-label], aside button[aria-label]')) {
       const label = (button.getAttribute('aria-label') || '').trim();
       const entry = [...agents.entries()].find(([, v]) => {
@@ -845,11 +899,11 @@
       const isActive = (!!chat?.id && watched?.chatId === chat.id) || button.getAttribute('aria-current') === 'page';
       if (isActive && id) sleepingAgents.delete(id);
       const hasUnreadDot = !!button.querySelector('[aria-label*="未读"], [title*="未读"]') || chat?.proactive_unread === true;
-      const isRunning = !!id && watched?.agentId === id && ['thinking', 'working', 'streaming', 'waiting'].includes(watched?.phase);
+      const isRunning = !!id && watched?.agentId === id && face !== 'idle';
       const isSleeping = !isActive && !isRunning && ((!!id && sleepingAgents.has(id)) || hasUnreadDot);
       const mark = button.querySelector('.sand-grok-bot-mark');
       const seaId = button.dataset.agentId || id;
-      oceanMark(mark, seaId, isRunning ? 'working' : isActive ? 'active' : isSleeping ? 'sleep' : 'idle');
+      oceanMark(mark, seaId, isRunning ? face : isActive ? 'active' : isSleeping ? 'sleep' : 'idle');
       if (isSleeping) {
         button.setAttribute('data-orca-sleeping', 'true');
         if (mark) {
@@ -909,6 +963,7 @@
     const current = { agentId, chatId, eventCount: 0, workers: new Map(), messages: new Map(), requests: new Map(), artifacts: [], acknowledged: new Set(),
       viewBoundary: chat?.proactive_unread ? (chat.unread_since || chat.updated_at) * 1000 - 1 : null };
     watched = current;
+    syncTide();
     refreshRoutineSummary(current);
     current.initial = (async () => {
       const result = await json('/api/library?chat_id=' + encodeURIComponent(chatId));
@@ -1262,6 +1317,7 @@
               clearTimeout(watched.statusTimer);
               watched.source?.close();
               watched = null;
+              syncTide();
             }
             agents.delete(key);
             sleepingAgents.delete(key);
@@ -1967,7 +2023,7 @@
       Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
         color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
         border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
-      link.href = new URL('./settings.html', location.href).href;
+      link.href = new URL('./settings.html', document.baseURI).href;
       link.textContent = '设置';
       (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
     };

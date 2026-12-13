@@ -40,7 +40,6 @@ class Relay:
         self._tasks: list[asyncio.Task] = []
         self._chat_users: dict[str, int] = {}
         self._delegations = asyncio.Event()
-        self.last_asks: dict[str, str] = {}
 
     def start(self) -> None:
         for chat in self.state.db.all_chats():
@@ -213,8 +212,6 @@ class Relay:
             if message.role == "user":
                 item = ui.Converter().message(message) or {}
                 text = ui.plain(" ".join(ui.strip_notes(message.text).split()))
-                if text:
-                    self.last_asks[chat_id] = text
                 files = item.get("files") or []
                 fallback = files[0].get("name", "File") if files else ("Photo" if item.get("images") else "")
                 if text or fallback:
@@ -231,12 +228,12 @@ class Relay:
                 data = message.data or {}
                 text = str(data.get("text") or "").strip()
                 chat_row = db.chat(chat_id)
-                if chat_row is not None and text and data.get("status") != "failed":
+                if chat_row is not None and text and data.get("status") == "completed":
                     from openmuse.memory_tools import record_work_log
 
-                    ask = self.last_asks.get(chat_id, "")
-                    summary = f"{ask} → {text}" if ask and ask not in text else text
-                    record_work_log(user_id, chat_row.bot_id, summary, source="worker")
+                    # The result event carries its task_id; a newer chat question may be unrelated.
+                    record_work_log(user_id, chat_row.bot_id, text, source="worker",
+                                    message_id=message.id, source_at=message.created_at)
             elif message.role == "custom" and message.kind == REPORT:
                 preview = ui.plain(message.data["summary"])
                 if event.seq is not None:
@@ -259,10 +256,7 @@ class Relay:
             except Exception as error:  # noqa: BLE001
                 logger.warning("record usage failed: %s", error)
             self.notify(user_id, "usage-changed") if user_id else None
-        elif isinstance(event, (RequestOpened, RequestClosed)):
-            self.notify(user_id, "activity")
-
-        elif isinstance(event, TurnEnded):
+            # Usage accounting must not consume the terminal event before settlement.
             current = self.running.pop(chat_id, None)
             result = event.result
             if db.delegation_for_chat(chat_id):
@@ -289,6 +283,9 @@ class Relay:
                 chat = db.chat(chat_id)
                 if chat is not None and not chat.titled and not chat.hidden:
                     asyncio.create_task(self._make_title(chat_id, user_id, chat.title))
+
+        elif isinstance(event, (RequestOpened, RequestClosed)):
+            self.notify(user_id, "activity")
 
         elif isinstance(event, SessionDeleted):
             self.forget_chat(chat_id)

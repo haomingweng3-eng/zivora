@@ -12,12 +12,8 @@ from work_agent_sdk import BrowserService
 from openmuse.api.common import open_session, own_chat, utility_chat
 from openmuse.auth import CurrentUser, websocket_user
 from openmuse.db import User
-from openmuse.nodes import node_of, online
+from openmuse.nodes import device_snapshot, online
 from openmuse.state import app_state
-
-
-def settings_local() -> bool:
-    return app_state().settings.local
 
 
 logger = logging.getLogger("openmuse")
@@ -62,8 +58,7 @@ async def browser_status(chat_id: str, user: User = CurrentUser):
     chat = own_chat(user, chat_id)
     runner = app_state().runner
     assert runner is not None
-    device = (await runner.nodes.status()).get(node_of(user), {})
-    available = bool(user.settings.get("browser", True) and online(user) and (settings_local() or device.get("browser")))
+    available = (await device_snapshot(user))["capabilities"]["browser"]
     attached = available and runner.service(BrowserService).attached(chat.id)
     return {"available": available, "browser": "attached" if attached else "idle" if available else "unavailable"}
 
@@ -164,26 +159,10 @@ async def control(websocket: WebSocket):
                     break
 
     await websocket.accept()
-    if target == "browser" and not user.settings.get("browser", True):
-        await websocket.send_json({"type": "closed", "reason": "工作电脑浏览器已关闭，请在「连接应用」中开启。"})
-        await websocket.close()
-        return
-    if not online(user):
-        await websocket.send_json({"type": "closed", "reason": "Your computer is offline"})
-        await websocket.close()
-        return
-
-    status = (await runner.nodes.status()).get(node_of(user)) or {}
-    if (
-        not settings_local()
-        and status.get("online")
-        and not status.get("screen" if target == "computer" else "browser")
-    ):
-        reason = (
-            "Screen control isn't on for this computer. Start the device program in a desktop session "
-            "(on a server: Xvfb and DISPLAY=:1)."
-            if target == "computer"
-            else "The browser isn't on for this computer. Install Chrome or Chromium and restart the device program."
+    snapshot = await device_snapshot(user)
+    if not snapshot["capabilities"]["screen" if target == "computer" else "browser"]:
+        reason = {"paused": "工作电脑已暂停。", "offline": "工作电脑离线。", "unpaired": "工作电脑尚未配对。"}.get(
+            snapshot["connection"], "当前设备未开放屏幕。" if target == "computer" else "当前设备未开放浏览器。"
         )
         await websocket.send_json({"type": "closed", "reason": reason})
         await websocket.close()
