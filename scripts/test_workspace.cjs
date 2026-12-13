@@ -195,7 +195,7 @@ test('new delivery refreshes only the open tray, preserves focus, and discards o
 
 // Run the real adapter IIFE, including RPC selection, the SSE snapshot and timers.
 // No extracted implementation or alternate routing logic, no live model or server.
-async function renderer({slow, fail, creating, shell} = {}) {
+async function renderer({slow, fail, creating, shell, delivery} = {}) {
   const owners = [], events = [], streams = new Map(), posts = [], reads = [], timers = new Set();
   const chats = ['a','c','d'].map(id => ({id, title:id, bot_id:'bot_' + id, preview:'hi'}));
   const bots = [...chats.map(c => ({id:c.bot_id, name:c.title})), {id:'bot_b',name:'b'}];
@@ -240,8 +240,9 @@ async function renderer({slow, fail, creating, shell} = {}) {
       if (p === '/api/me') data = {user:{id:'test'}};
       else if (p === '/api/bots') data = {bots};
       else if (p === '/api/chats' && options.method === 'POST') {
+        const ordinal = posts.filter(p => p === '/api/chats').length;
         if (creating) await created;
-        data = {id:'b',title:'b',bot_id:'bot_b'};
+        data = {id:ordinal === 1 ? 'b' : 'b' + ordinal,title:'b',bot_id:'bot_b'};
       } else if (p === '/api/chats') data = {chats};
       else if (p === '/api/routines') data = {routines:[]};
       else if (p === '/api/library') {
@@ -256,7 +257,11 @@ async function renderer({slow, fail, creating, shell} = {}) {
         if (id === slow) await gate;
         if (id === fail) throw new Error('device status offline');
         data = {available:true, browser:'ready'};
-      } else if (p.endsWith('/messages')) data = {message_id:'sent'};
+      } else if (p.endsWith('/messages')) {
+        if (delivery) await delivery(p, JSON.parse(options.body).text);
+        data = {message_id:'sent-' + posts.length};
+      } else if (p.endsWith('/status')) data = {activity:delivery ? 'running' : 'idle'};
+      else if (p.endsWith('/stop')) data = {ok:true};
       else if (p.includes('/requests/')) data = {ok:true};
       else throw new Error('unexpected fixture path: ' + p);
       return {ok:true, status:200, json:async () => data};
@@ -708,4 +713,96 @@ test('Desktop result: failure is visible and retries use only the chosen file on
   assert.equal(tray.find('zv-work-hint').textContent,'');
   assert.deepEqual(reads.filter(p => p.startsWith('/api/uploads/')),['/api/uploads/v1','/api/uploads/v1']);
   assert.deepEqual(shell.saved,['计划1.csv']);
+});
+
+test('first send: one creation, same chat and ordered delivery even across a roster refresh', async () => {
+  let release;
+  const gate = new Promise(resolve => {release = resolve;});
+  const sent = [];
+  const {api, open, create, posts} = await renderer({creating:true, delivery:async (p, text) => {
+    sent.push(text);
+    if (text === 'original') await gate;
+  }});
+  await open('bot_b');
+  const send = (clientNonce,prompt) => api.rpc.sendPrompt({agentId:'bot_b',clientNonce,prompt});
+  const first = send('1','original');
+  const echo = send('1','original');
+  await flush();
+  await api.rpc.listAgents();
+  const second = send('2','correction');
+  await flush();
+  create();
+  await flush(); await flush();
+  const before = sent.slice();
+  release();
+  await Promise.all([first,echo,second]);
+  assert.deepEqual(posts, ['/api/chats','/api/chats/b/messages','/api/chats/b/messages']);
+  assert.deepEqual(before,['original']);
+  assert.deepEqual(sent,['original','correction']);
+  assert.equal(api.activeChat().id,'b');
+});
+
+test('first send: stop during creation cancels queued work, not an explicit restart or another chat', async () => {
+  const sent = [];
+  const {api, open, create, posts} = await renderer({creating:true, delivery:(p, text) => sent.push(text)});
+  await open('bot_b');
+  const send = (clientNonce,prompt) => api.rpc.sendPrompt({agentId:'bot_b',clientNonce,prompt});
+  const first = send('1','original');
+  await flush();
+  const second = send('2','correction');
+  await flush();
+  const stop = api.rpc.interruptAgentRun({agentId:'bot_b'});
+  const third = send('3','restart');
+  await open('d');
+  const other = await api.rpc.sendPrompt({agentId:'d',clientNonce:'4',prompt:'aside'});
+  assert.equal(other.accepted,true);
+  create();
+  const [one,two,,three] = await Promise.all([first,second,stop,third]);
+  assert.deepEqual([one.status,two.status,three.status], ['cancelled','cancelled','accepted']);
+  assert.equal((await send('1','original')).accepted,false);
+  assert.deepEqual(posts, ['/api/chats','/api/chats/d/messages','/api/chats/b/messages']);
+  assert.deepEqual(sent,['aside','restart']);
+  assert.equal(api.activeChat().id,'d');
+});
+
+test('first send: stop immediately, no phantom chat or late message, new nonce can start normally', async () => {
+  const {api,open,posts} = await renderer();
+  await open('bot_b');
+  const first = api.rpc.sendPrompt({agentId:'bot_b',clientNonce:'1',prompt:'discard'});
+  await api.rpc.interruptAgentRun({agentId:'bot_b'});
+  assert.equal((await first).accepted, false);
+  assert.deepEqual(posts, []);
+  await api.rpc.sendPrompt({agentId:'bot_b',clientNonce:'2',prompt:'start'});
+  assert.deepEqual(posts, ['/api/chats','/api/chats/b/messages']);
+});
+
+test('first send: stop after dispatch is ordered after the pending POST and before restart', async () => {
+  let release;
+  const gate = new Promise(resolve => {release=resolve;});
+  const {api,open,posts} = await renderer({delivery:async (p,text)=>{ if (text === 'start') await gate; }});
+  await open('bot_b');
+  const send = (clientNonce,prompt) => api.rpc.sendPrompt({agentId:'bot_b',clientNonce,prompt});
+  const first = send('1','start');
+  await flush(); await flush();
+  assert.equal(posts.at(-1),'/api/chats/b/messages');
+  const stale = send('2','obsolete');
+  const stop = api.rpc.interruptAgentRun({agentId:'bot_b'});
+  const restart = send('3','restart');
+  await flush();
+  const paused=posts.slice();
+  release();
+  await Promise.all([first,stale,stop,restart]);
+  assert.deepEqual(paused,['/api/chats','/api/chats/b/messages']);
+  assert.deepEqual(posts,['/api/chats','/api/chats/b/messages','/api/chats/b/stop','/api/chats/b/messages']);
+});
+
+test('first send: a stale or unknown stop never touches a different or idle job', async () => {
+  const {api,open,posts,reads} = await renderer();
+  await open('d');
+  await api.rpc.interruptAgentRun({agentId:'missing'});
+  await api.rpc.interruptAgentRun({agentId:'bot_b'});
+  await api.rpc.interruptAgentRun({agentId:'d'});
+  assert.deepEqual(posts,[]);
+  assert.deepEqual(reads.filter(p => p.endsWith('/status')), ['/api/chats/d/status']);
+  assert.equal(api.activeChat().id,'d');
 });

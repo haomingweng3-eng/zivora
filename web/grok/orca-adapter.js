@@ -8,6 +8,26 @@
   const accepted = new Map();
   const noncesByMessage = new Map();
   const pendingSends = new Map();
+  // One short-lived delivery lane per conversation (or bot before its first chat).
+  // It serializes RPC acceptance, never the agent's actual work.
+  const deliveries = new Map();
+  function laneFor(agentId, agent) {
+    const chatId = agent.chat?.id;
+    let lane = deliveries.get(chatId) || deliveries.get(agentId);
+    if (!lane) lane = { epoch: 0, tail: Promise.resolve(), chat: agent.chat };
+    deliveries.set(agentId, lane);
+    if (chatId) deliveries.set(chatId, lane);
+    return lane;
+  }
+  function enqueue(lane, run) {
+    const result = lane.tail.then(run);
+    const tail = lane.tail = result.then(cleanup, cleanup);
+    function cleanup() {
+      if (lane.tail !== tail) return;
+      for (const [id, current] of deliveries) if (current === lane) deliveries.delete(id);
+    }
+    return result;
+  }
   const fileNames = new Map();
   const pendingRequests = new Map();
   const retiredTitles = /^(?:new chat|新对话|桥接验收|QQ邮箱接管验收|对话体验验收|只读画面真实工作会话|网页联调助手|卧推讨论|bench(?:\b|-)|park bench\b|steer[ -]test|quiet-test|blockme|m1-test|policy-test|pathlib\s*(?:复现|复制)|(?:Python 文档研究|一句话了解我(?:的能力|能帮你什么))$|12306\s*(?:实测|Rail-Inflight Test)|高德地图实测)/i;
@@ -1307,26 +1327,43 @@
       const { agentId, clientNonce, prompt } = args;
       if (accepted.has(clientNonce)) return accepted.get(clientNonce);
       const owner = selection;
-      // Reserve the nonce before watch() or chat creation can yield.
-      const promise = Promise.resolve().then(async () => {
-        const agent = agents.get(agentId);
-        if (!agent) throw new Error('Orca conversation was not found');
-        if (!agent.chat) {
-          agent.chat = await json('/api/chats', 'POST', { title: agent.bot.name, bot_id: agent.bot.id });
+      const agent = agents.get(agentId);
+      if (!agent) throw new Error('Orca conversation was not found');
+      const lane = laneFor(agentId, agent);
+      const epoch = lane.epoch;
+      const cancelled = { accepted: false, status: 'cancelled', clientNonce };
+      const stale = () => {
+        const current = agents.get(agentId);
+        return epoch !== lane.epoch || !current || current.bot?.id !== agent.bot?.id ||
+          (current.chat && current.chat.id !== lane.chat?.id);
+      };
+      // Reserve the nonce and queue position synchronously, before any await.
+      const promise = enqueue(lane, async () => {
+        if (stale()) return cancelled;
+        if (!lane.chat) {
+          const chat = await json('/api/chats', 'POST', { title: agent.bot.name, bot_id: agent.bot.id });
+          const current = agents.get(agentId);
+          if (!current || current.bot?.id !== agent.bot.id || (current.chat && current.chat.id !== chat.id)) return cancelled;
+          // Even if stopped, remember the empty chat for a later explicit restart.
+          lane.chat = current.chat = chat;
+          deliveries.set(chat.id, lane);
         }
-        // Creating a chat can finish after the user has selected another agent.
-        // Send to the intended recipient, but don't switch the foreground back.
-        if (selection === owner && (!owner || owner.agentId === agentId)) await watch(agentId, agent.chat.id);
+        if (stale()) return cancelled;
+        const chatId = lane.chat.id;
+        const recipient = agents.get(agentId);
+        if (!recipient.chat) recipient.chat = lane.chat;
+        if (selection === owner && (!owner || owner.agentId === agentId)) await watch(agentId, chatId);
+        if (stale()) return cancelled;
         const pending = { nonce: clientNonce, text: prompt.trim() };
-        pendingSends.set(agent.chat.id, pending);
-        return json(chatPath(agent.chat.id) + '/messages', 'POST', { text: prompt,
+        pendingSends.set(chatId, pending);
+        return json(chatPath(chatId) + '/messages', 'POST', { text: prompt,
           attachments: (args.attachmentPaths ?? []).map(uploadId).filter(Boolean) })
           .then(result => {
             const echoEntryId = result.message_id ?? pending.messageId;
             if (echoEntryId) noncesByMessage.set(echoEntryId, clientNonce);
             const current = watched;
-            if (current?.agentId === agentId && current.chatId === agent.chat.id) publishTranscript(current);
-            if (pendingSends.get(agent.chat.id) === pending) pendingSends.delete(agent.chat.id);
+            if (current?.agentId === agentId && current.chatId === chatId) publishTranscript(current);
+            if (pendingSends.get(chatId) === pending) pendingSends.delete(chatId);
             return { accepted: true, status: 'accepted', clientNonce, echoEntryId };
           });
       });
@@ -1507,8 +1544,21 @@
       return { ok: true };
     },
     async interruptAgentRun({ id, agentId = id }) {
-      const chat = agents.get(agentId)?.chat;
-      if (chat) return json(chatPath(chat.id) + '/stop', 'POST');
+      const agent = agents.get(agentId);
+      if (!agent || (!agent.chat && !deliveries.has(agentId))) return;
+      const lane = laneFor(agentId, agent);
+      // Invalidate only earlier unposted prompts. A later explicit send queues
+      // behind the stop, so an in-flight POST cannot outrun or swallow it.
+      ++lane.epoch;
+      const chatId = lane.chat?.id;
+      if (!chatId) return;
+      return enqueue(lane, async () => {
+        const same = () => agents.get(agentId)?.chat?.id === chatId;
+        if (!same()) return;
+        const status = await json(chatPath(chatId) + '/status');
+        if (!same() || !['running', 'waiting'].includes(status.activity)) return;
+        return json(chatPath(chatId) + '/stop', 'POST');
+      });
     },
   };
 
