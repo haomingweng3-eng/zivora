@@ -105,4 +105,3 @@ class WatchRoutingTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://example.test/notice", job.prompt)
         self.assertIn("开放预约", job.prompt)
         self.assertEqual(len(self.model.turns), 1)
-

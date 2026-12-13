@@ -164,4 +164,3 @@ class ApprovalExpiryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.data["task_id"], result.data["status"]), (child.id, "cancelled"))
         self.assertEqual(self.calls, [child.id])
         self.assertEqual(self.decisions, [])
-
