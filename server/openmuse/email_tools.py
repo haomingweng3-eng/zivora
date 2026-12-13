@@ -186,6 +186,15 @@ async def send_draft_async(user: User, draft_id: str, patch: dict | None = None)
             raise ToolError("收件人为空，不能发送", code="missing_recipient")
         row = state.db.update_draft(draft_id, user.id, merged) or row
         draft = row["draft"]
+        # Persist the user's edits in the transcript before contacting SMTP.
+        from openmuse.api.common import open_session
+        chat = state.db.chat(row["chat_id"])
+        if chat is not None:
+            session = await open_session(chat)
+            await session.update_message(row["message_id"], data={
+                "draft": draft, "groupId": row["group_id"], "status": "editable",
+                "route": row["route"], "verified": row["verified"], "environment": "本机 Mailpit 测试邮箱",
+            })
     recipients = list(draft.get("to") or [])
     if not recipients:
         raise ToolError("收件人为空，不能发送", code="missing_recipient")

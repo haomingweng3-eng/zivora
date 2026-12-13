@@ -51,7 +51,9 @@ WMO = {
 
 
 def condition(code: int) -> tuple[str, str]:
-    return WMO.get(code, ("Cloudy", "阴"))
+    if code not in WMO:
+        raise ToolError("没有可靠的天气现象数据", code="bad_weather")
+    return WMO[code]
 
 
 def _ms(iso: str, tz: str) -> int:
@@ -96,19 +98,30 @@ async def weather_report(
     current = data.get("current") or {}
     daily = data.get("daily") or {}
     hourly = data.get("hourly") or {}
-    now_code = int(current.get("weather_code") or 0)
+    if current.get("temperature_2m") is None or current.get("weather_code") is None or current.get("is_day") is None:
+        raise ToolError("实时天气数据缺失，暂时不能展示天气卡", code="bad_weather")
+    now_code = int(current["weather_code"])
     code_name, code_zh = condition(now_code)
     location = place.get("name") or city
-    temp = float(current.get("temperature_2m") or 0)
+    temp = float(current["temperature_2m"])
+    for series, fields in (
+        (daily, ("weather_code", "temperature_2m_max", "temperature_2m_min", "precipitation_probability_max", "precipitation_sum", "snowfall_sum")),
+        (hourly, ("weather_code", "temperature_2m", "is_day", "precipitation_probability", "snowfall")),
+    ):
+        count = len(series.get("time") or [])
+        for field in fields:
+            values = series.get(field) or []
+            if len(values) < count or any(value is None for value in values[:count]):
+                raise ToolError("预报数据不完整，暂时不能展示天气卡", code="bad_weather")
     days = []
     for i, day in enumerate(daily.get("time") or []):
-        code = int((daily.get("weather_code") or [0])[i])
-        precip = float((daily.get("precipitation_probability_max") or [0])[i] or 0) / 100
+        code = int(daily["weather_code"][i])
+        precip = float(daily["precipitation_probability_max"][i]) / 100
         days.append({
             "date": day,
             "condition": condition(code)[0],
-            "max_c": float((daily.get("temperature_2m_max") or [0])[i]),
-            "min_c": float((daily.get("temperature_2m_min") or [0])[i]),
+            "max_c": float(daily["temperature_2m_max"][i]),
+            "min_c": float(daily["temperature_2m_min"][i]),
             "precip_chance": precip,
             "precip_type": "rain" if precip >= 0.3 else "clear",
             "precip_mm": daily["precipitation_sum"][i],
@@ -120,11 +133,11 @@ async def weather_report(
     for i, hour in enumerate(hourly.get("time") or []):
         hours.append({
             "start_ms": _ms(hour, tz),
-            "condition": condition(int((hourly.get("weather_code") or [0])[i]))[0],
-            "temperature_c": float((hourly.get("temperature_2m") or [0])[i]),
+            "condition": condition(int(hourly["weather_code"][i]))[0],
+            "temperature_c": float(hourly["temperature_2m"][i]),
             "daylight": bool(hourly["is_day"][i]),
-            "precip_chance": float((hourly.get("precipitation_probability") or [0])[i] or 0) / 100,
-            "precip_type": "rain" if float((hourly.get("precipitation_probability") or [0])[i] or 0) >= 30 else "clear",
+            "precip_chance": float(hourly["precipitation_probability"][i]) / 100,
+            "precip_type": "rain" if float(hourly["precipitation_probability"][i]) >= 30 else "clear",
             "snow_mm": hourly["snowfall"][i] * 10,
         })
     summary = f"{location}现在 {round(temp)}°C，{code_zh}。"
@@ -138,7 +151,7 @@ async def weather_report(
         summary = forecast
     periods = []
     for start, end in [(0, 6), (6, 12), (12, 18), (18, 24)]:
-        values = [prob for stamp, prob in zip(hourly["time"], hourly["precipitation_probability"])
+        values = [prob for stamp, prob in zip(hourly.get("time") or [], hourly.get("precipitation_probability") or [])
                   if stamp.startswith(date) and start <= int(stamp[11:13]) < end and prob is not None]
         if values:
             periods.append(f"{start}–{end}时最高降水概率{max(values)}%")

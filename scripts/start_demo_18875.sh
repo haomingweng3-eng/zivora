@@ -12,8 +12,8 @@ if [[ -n "${PYTHON_BIN:-}" ]]; then
   PY="$PYTHON_BIN"
 elif [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
   PY="$REPO_ROOT/.venv/bin/python"
-elif [[ -x "${REPO_ROOT}/../research-sources/WorkAgentSDK/.venv/bin/python" ]]; then
-  PY="${REPO_ROOT}/../research-sources/WorkAgentSDK/.venv/bin/python"
+elif [[ -x "$REPO_ROOT/../research-sources/WorkAgentSDK/.venv/bin/python" ]]; then
+  PY="$REPO_ROOT/../research-sources/WorkAgentSDK/.venv/bin/python"
 else
   PY="$(command -v python3)"
 fi
@@ -28,6 +28,7 @@ if [[ -f "$HOME/.orca/api.env" ]]; then
   set +a
 fi
 
+mkdir -p "$HOME/.orca"
 export NO_PROXY=localhost,127.0.0.1
 export OPENMUSE_DEMO_OPEN=1
 export OPENMUSE_DEMO_EMAIL="${OPENMUSE_DEMO_EMAIL:-availability-probe@example.test}"
@@ -44,7 +45,10 @@ export PYTHONPATH="$REPO_ROOT:$SERVER"
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
 echo "== server"
-lsof -tiTCP:18875 | xargs kill 2>/dev/null || true
+if lsof -nPiTCP:18875 -sTCP:LISTEN >/dev/null; then
+  echo "18875 已有服务，未停止现有进程"
+  exit 1
+fi
 sleep 1
 (
   cd "$SERVER"

@@ -109,6 +109,20 @@ class EmailDraftTest(unittest.TestCase):
         self.assertEqual(session.updated[0][0], draft_id)
         self.assertEqual(session.updated[0][1]["status"], "sent")
 
+    def test_failed_connection_keeps_last_edit(self):
+        import asyncio
+        asyncio.run(email_tools.draft_email.function(
+            self.ctx, to=["review@example.test"], subject="原题", body="旧稿"))
+        key = self.ctx.messages[0].id
+        session = FakeSession()
+        with patch.object(email_tools.smtplib, "SMTP", side_effect=ConnectionRefusedError), patch(
+            "openmuse.api.common.open_session", AsyncMock(return_value=session)
+        ), self.assertRaises(ConnectionRefusedError):
+            asyncio.run(email_tools.send_draft_async(self.user, key, {"body": "改后正文"}))
+        self.assertEqual(session.updated[-1][1]["draft"]["body"], "改后正文")
+        self.assertEqual(session.updated[-1][1]["status"], "editable")
+        self.assertEqual(self.db.draft(key, self.user.id)["draft"]["body"], "改后正文")
+
     def test_discard_updates_same_message(self):
         import asyncio
         asyncio.run(email_tools.draft_email.function(

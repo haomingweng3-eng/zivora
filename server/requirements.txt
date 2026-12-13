@@ -8,3 +8,5 @@ Pillow>=10
 # SDK native MCP client for optional upstream Memory/Fetch/Search servers
 mcp==2.3.0
 beautifulsoup4>=4.12,<5
+
+hypercorn>=0.16
