@@ -951,7 +951,40 @@
     }
   }
 
+  function syncRevisions() {
+    if (!watched) return;
+    const latest = new Map();
+    for (const file of watched.artifacts) {
+      if (file.series_id && file.revision > (latest.get(file.series_id)?.revision || 1))
+        latest.set(file.series_id, file);
+    }
+    const rowFor = id => document.querySelector('[data-row-key^="file-' + CSS.escape(id) + '@"]');
+    for (const file of watched.artifacts) {
+      const newest = latest.get(file.series_id);
+      if (!newest) continue;
+      const row = rowFor(file.id);
+      const card = row?.querySelector('button:not(.zivora-revision)');
+      if (!card || card.dataset.latest === newest.id) continue;
+      const current = file.id === newest.id;
+      const badge = document.createElement(current ? 'span' : 'button');
+      badge.className = 'zivora-revision';
+      badge.textContent = '第 ' + file.revision + ' 版' + (current ? ' · 最新' : ' · 查看最新版 ↓');
+      if (!current) badge.onclick = event => {
+        event.stopPropagation();
+        const target = rowFor(newest.id)?.querySelector('button:not(.zivora-revision)');
+        if (target) {
+          target.scrollIntoView({block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'});
+          target.focus({preventScroll: true});
+        } else download(filePath(newest), newest.name);
+      };
+      row.querySelector('.zivora-revision')?.remove();
+      card.dataset.latest = newest.id;
+      card.after(badge);
+    }
+  }
+
   function syncSidebarSleeping() {
+    syncRevisions();
     syncCollection();
     const mode = tideMode(watched);
     const face = mode === 'waiting' ? 'waiting' : mode ? 'working' : 'idle';
@@ -972,8 +1005,7 @@
         greeting.className = 'zivora-welcome';
         const friend = document.createElement('i');
         oceanMark(friend, 'ocean', 'idle');
-        greeting.append(friend, '知意而行 · Zivora');
-        greeting.append(galleryNode('button', '探索馆藏 ↗', () => insertDraft('/馆藏 ')));
+        greeting.append(friend, '今天，想一起做点什么？');
         chat.append(greeting);
       }
     }
@@ -1148,6 +1180,13 @@
               if (data.message.room_prompt) reconcileActivity(current);
               trackWorker(current, data.message);
               current.messages.set(data.message.id, data.message);
+              if (data.message.kind === 'openmuse.file') {
+                json('/api/library?chat_id=' + encodeURIComponent(current.chatId)).then(({artifacts}) => {
+                  if (watched !== current) return;
+                  current.artifacts = artifacts;
+                  syncRevisions();
+                }).catch(() => {});
+              }
               if (data.message.role === 'assistant' && data.message.text) {
                 updateRowPreview(current.agentId, data.message.text);
               }

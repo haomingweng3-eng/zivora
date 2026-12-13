@@ -1425,6 +1425,9 @@ Do not claim a website was checked, an email sent, or a file created without too
 
 
 def make_model(settings: Settings) -> Any:
+    if settings.model_api == "codex-cli":
+        from openmuse.codex_model import CodexCLI
+        return CodexCLI()
     if settings.model_api in ("compatible", "openai"):
         options: dict[str, Any] = {
             "base_url": settings.compatible_base_url,

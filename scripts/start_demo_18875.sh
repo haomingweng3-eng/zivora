@@ -30,6 +30,9 @@ fi
 
 mkdir -p "$HOME/.orca"
 export NO_PROXY=localhost,127.0.0.1
+if [[ "${ZIVORA_INFERENCE:-}" == codex-cli ]]; then
+  export OPENMUSE_MODEL_API=codex-cli OPENMUSE_MODEL=codex-cli
+fi
 export OPENMUSE_DEMO_OPEN=1
 export OPENMUSE_DEMO_EMAIL="${OPENMUSE_DEMO_EMAIL:-availability-probe@example.test}"
 export OPENMUSE_DATA_DIR="$DATA"

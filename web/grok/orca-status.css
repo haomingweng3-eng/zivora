@@ -143,7 +143,7 @@
 .zivora-welcome {
   position:absolute;top:44%;left:50%;transform:translate(-50%,-50%);
   display:grid;justify-items:center;gap:10px;pointer-events:none;
-  font-size:17px;font-weight:500;color:#999;white-space:nowrap;
+  font-size:22px;font-weight:500;color:light-dark(#283737,#dedfdf);white-space:nowrap;
 }
 .zivora-welcome i {display:block;width:80px;height:80px}
 @media(prefers-reduced-motion:no-preference){
@@ -196,17 +196,17 @@
 .zivora-tide[data-mode=working] {block-size:0; position:relative; z-index:1}
 .zivora-tide[data-mode=working]::before {margin-block-end:5px}
 @media(prefers-reduced-motion:no-preference) {
-  .zivora-tide:not([hidden])::before {animation:zivora-swell .8s ease-out both}
+  .zivora-tide:not([hidden])::before {animation:zivora-swell 2.4s ease-in-out infinite alternate}
   @keyframes zivora-swell {
     from {transform:translateX(-6px) scaleY(.15); opacity:.25}
     55% {transform:translateX(2px) scaleY(1.18)}
     to {transform:none; opacity:1}
   }
 }
-.zivora-welcome button,.zivora-viewer button,.zivora-gallery button {
+.zivora-viewer button,.zivora-gallery button {
   pointer-events:auto;cursor:pointer;color:inherit;font:inherit;background:none;border:0;padding:0;
 }
-.zivora-welcome button {font-size:14px;color:#95b8bb}
+
 .zivora-gallery {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 10px;width:min(520px,48vw);margin:10px 0}
 .zivora-gallery button {text-align:left;overflow:hidden}
 .zivora-gallery img {display:block;width:100%;aspect-ratio:1.65;object-fit:cover;border-radius:12px;background:#252525;transition:filter .2s}
@@ -221,3 +221,6 @@
 .zivora-viewer a {margin-left:auto;color:#bddddd}
 .zivora-viewer button {padding:7px 12px;background:#ffffff12;border-radius:30px}
 .zivora-viewer footer button:last-child {background:white;color:#151515}
+.zivora-revision {display:block;margin:5px 0 0 9px;background:none;border:0;padding:0;font:12px/1.6 system-ui;color:light-dark(#197065,#8ac9bf)}
+button.zivora-revision {cursor:pointer;color:light-dark(#606768,#aaa)}
+button.zivora-revision:hover {text-decoration:underline}
