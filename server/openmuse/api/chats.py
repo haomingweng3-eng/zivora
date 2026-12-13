@@ -14,7 +14,9 @@ from work_agent_sdk.core.messages import image_mime_type
 from work_agent_sdk.workspace.image_tool import shrink_image
 
 from openmuse import ui
-from openmuse.api.common import create_chat, open_session, own_chat, sse, with_heartbeat
+from openmuse.api.common import (
+    create_chat, current_requests, expired_approval, open_session, own_chat, sse, with_heartbeat,
+)
 from openmuse.auth import CurrentUser
 from openmuse.db import Chat, User
 from openmuse.files import delete_uploads_of_chat, save_upload, upload_path
@@ -294,19 +296,35 @@ async def chat_messages(chat_id: str, limit: int = 200, user: User = CurrentUser
 @router.get("/chats/{chat_id}/work")
 async def chat_work(chat_id: str, user: User = CurrentUser):
     session = await open_session(own_chat(user, chat_id))
+    # An explicitly empty final result is authoritative, not a missing preview.
+    settled = {
+        m.data["task_id"]: m.data["text"] for m in await session.history()
+        if isinstance(m, CustomMessage) and m.kind == "agent.result" and isinstance(m.data, dict)
+        and isinstance(m.data.get("task_id"), str) and isinstance(m.data.get("text"), str)
+    }
     items = []
     for child in await session.children():
         info = await child.info()
         if info.task is None or info.task.mode != "background":
             continue
+        pending = await current_requests(child)
+        if info.activity == "waiting" and not pending:
+            info = await child.info()
         history = await child.history()
         goal = next((m.text for m in history if m.role == "user"), "")
-        result = next((m.text for m in reversed(history) if m.role == "assistant" and m.text.strip()), "")
+        result = settled.get(info.id) if info.activity == "idle" else None
+        if result is None:
+            result = ""
+            for message in reversed(history):
+                if isinstance(message, CustomMessage) and message.kind == "work.updated":
+                    break  # No summary from before the latest revision.
+                if message.role == "assistant" and message.text.strip():
+                    result = message.text
+                    break
         remote_tool = next((
             m.tool_name for m in reversed(history)
             if m.role == "tool" and m.tool_name.startswith(("browser_", "computer_"))
         ), "")
-        pending = await child.pending()
         items.append({
             "id": info.id,
             "title": goal.splitlines()[0][:100] if goal else "正在处理的工作",
@@ -491,10 +509,10 @@ def _terminal_run(chat_id: str, activity: str) -> dict | None:
             "error": {"message": last["error"] or ""} if last["status"] in ("error", "rejected") else None}
 
 
-async def _work_state(session, info):
+async def _work_state(session, info, pending):
     # Only expose user-facing questions. The owning root routes answers to descendants.
     requests = [dict(ui.request(item), session_id=item.session_id)
-                for item in await session.pending() if item.answered_by == "user"]
+                for item in pending if item.answered_by == "user"]
     workers = []
     for child in await session.children():
         state = await child.info()
@@ -515,8 +533,8 @@ async def _work_state(session, info):
 async def chat_status(chat_id: str, user: User = CurrentUser):
     chat = own_chat(user, chat_id)
     session = await open_session(chat)
-    info = await session.info()
-    return await _work_state(session, info)
+    pending = await current_requests(session)
+    return await _work_state(session, await session.info(), pending)
 
 
 class AnswerIn(BaseModel):
@@ -542,14 +560,14 @@ async def rewind_chat(chat_id: str, body: RewindIn, user: User = CurrentUser):
 @router.post("/chats/{chat_id}/requests/{request_id}")
 async def answer_request(chat_id: str, request_id: str, body: AnswerIn, user: User = CurrentUser):
     session = await open_session(own_chat(user, chat_id))
-    if request_id not in {item.id for item in await session.pending() if item.answered_by == "user"}:
-        raise HTTPException(409, "This request has already been answered")
+    if request_id not in {item.id for item in await current_requests(session) if item.answered_by == "user"}:
+        raise HTTPException(409, "This request is no longer pending")
     try:
         await session.answer(request_id, body.value).queued()
     except InvalidAnswer as error:
         raise HTTPException(400, str(error)) from None
     except (RequestClosed, SessionClosed):
-        raise HTTPException(409, "This request has already been answered") from None
+        raise HTTPException(409, "This request is no longer pending") from None
     return {"ok": True}
 
 
@@ -569,14 +587,15 @@ async def stream_chat(chat_id: str, request: Request, after: int | None = None, 
     cursor = _cursor(request, after)
     resumed = cursor is not None
     after = cursor if resumed else state.relay.last_seq(chat.id)
-    converter = ui.Converter()
+    pending = await current_requests(session)
+    converter = ui.Converter(draft_for=lambda mid: state.db.visible_draft(user.id, chat.id, mid))
     converter.scheduled_turns.update(state.db.scheduled_turns(chat.id))
     messages = [item for item in (converter.message(message) for message in await session.history()) if item]
     for item in messages:
         if item["role"] == "user":
             item["text"] = ui.strip_notes(item["text"])
     info = await session.info()
-    work = await _work_state(session, info) if not resumed else None
+    work = await _work_state(session, info, pending) if not resumed else None
     last = state.db.last_run(chat.id)
     error = None
     error_status = None
@@ -602,6 +621,12 @@ async def stream_chat(chat_id: str, request: Request, after: int | None = None, 
                 }
             )
         async for event in session.events(after=after, snapshot=not resumed):
+            # Cursor replay must not re-offer historical approvals already past deadline.
+            if event.type == "request_opened" and expired_approval(event.request):
+                continue
+            if (event.type == "turn_ended" and event.result.status == "waiting"
+                    and event.result.pending and all(expired_approval(p) for p in event.result.pending)):
+                continue
             for item in converter.events(event):
                 if item.get("type") == "message" and item["message"]["role"] == "user":
                     item["message"]["text"] = ui.strip_notes(item["message"]["text"])

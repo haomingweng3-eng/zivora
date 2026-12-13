@@ -367,9 +367,21 @@ class Database:
         )
         return self.draft(draft_id, user_id) or {}
 
+    def visible_draft(self, user_id: int, chat_id: str, message_id: str) -> dict | None:
+        """Resolve a card only in its own visible conversation and account."""
+        return self._draft_record(self._one(
+            "SELECT d.* FROM drafts d JOIN chats c ON c.id=d.chat_id AND c.user_id=d.user_id "
+            "WHERE d.user_id=? AND d.chat_id=? AND d.id=? AND d.message_id=d.id AND c.hidden=0",
+            user_id, chat_id, message_id,
+        ))
+
     def draft(self, draft_id: str, user_id: int | None = None) -> dict | None:
         row = (self._one("SELECT * FROM drafts WHERE id = ? AND user_id = ?", draft_id, user_id)
                if user_id is not None else self._one("SELECT * FROM drafts WHERE id = ?", draft_id))
+        return self._draft_record(row)
+
+    @staticmethod
+    def _draft_record(row: sqlite3.Row | None) -> dict | None:
         if row is None:
             return None
         value = dict(row)

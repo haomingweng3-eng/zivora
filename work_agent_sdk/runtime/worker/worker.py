@@ -490,14 +490,14 @@ class SessionWorker:
                     result.id, status="cancelled", content=[TextPart(text=text)], error=text, error_code=request_status
                 )
 
-    async def end_parked(self, status: str) -> TurnResult | None:
+    async def end_parked(self, status: str, *, data: Any = None) -> TurnResult | None:
         state = await self.state()
         turn = state.turn
         if turn is None or turn.phase != "parked":
             return None
 
         await self.end_waits(turn.id, "unanswered" if status == "cancelled" else "cancelled")
-        result = TurnResult(turn_id=turn.id, status=status)
+        result = TurnResult(turn_id=turn.id, status=status, data=data)
         await self.append(TurnEnded(result=result, turn_id=turn.id))
         await self.lifecycle.notify("turn_ended", await self.session_ref(), result)
         self.resolve_turn(turn.id, result)

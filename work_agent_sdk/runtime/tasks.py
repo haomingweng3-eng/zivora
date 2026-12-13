@@ -105,6 +105,11 @@ class TaskTree:
                 data=settled.model_dump(mode="json"),
                 for_model=json.dumps(settled.for_model(), ensure_ascii=False),
             )
+            if result.status == "cancelled" and result.data == {"reason": "approval_expired"}:
+                # Record the exact child outcome, but never turn an expired card
+                # into a fresh parent model invocation over a newer conversation.
+                await parent.add_message(message)
+                return
             child = await self.sessions.worker(ref.id)
             root_turn_id = child.record.config.metadata.get("_sdk_root_turn_id")
             await parent.enqueue(QueueItem(session_id=parent.session_id, message=message, source="agent",
@@ -199,7 +204,7 @@ class TaskControlImpl:
             raise Suspended("task")
         return recorded.result
 
-    async def send(self, task_id: str, prompt: str) -> None:
+    async def send(self, task_id: str, prompt: str, *, active_only: bool = False) -> None:
         ctx = self._ctx
         scope = require_scope(self._scope, "ctx.tasks.send")
         count = scope.sends.get(task_id, 0)
@@ -207,8 +212,22 @@ class TaskControlImpl:
         child = await self._child_worker(task_id)
 
         async def send() -> str:
-            item = await self._tree.send_prompt(child, prompt)
-            return item.id
+            if not active_only:
+                return (await self._tree.send_prompt(child, prompt)).id
+            segment = child.segment
+            async with child.queue_lock:
+                if (not child.open or child._held or child.shutting_down or segment is None
+                        or child.segment is not segment or not segment.accepting_updates or segment.finalizing
+                        or (await child.state()).pending_requests()):
+                    raise ToolError(
+                        "The worker is no longer accepting live changes. This revision was NOT queued or applied. "
+                        "Do not present the previous result as revised or automatically restart it.",
+                        code="revision_closed",
+                    )
+                item = QueueItem(session_id=child.session_id, message=UserMessage(text=prompt),
+                                 source="agent", metadata={"_sdk_revision_for": segment.turn_id})
+                await child.enqueue(item)
+                return item.id
 
         await ctx.step(f"work_agent_sdk.send.{task_id}.{count}", send)
 

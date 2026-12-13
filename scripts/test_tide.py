@@ -70,6 +70,33 @@ def exercise(page):
     tide = dock.locator(".zivora-tide")
     expect(shell).to_be_visible()
     expect(tide).to_be_hidden()
+    work = page.locator('main[data-zv-stage] .sand-chat-header > #orca-tools')
+    tray = page.locator('dialog#orca-dock')
+    expect(work).to_have_count(1)
+    expect(work).to_be_visible()
+    fixtures["/api/library"]["artifacts"] = [
+        {"id": "v1", "chat_id": "a", "series_id": "csv", "name": "初稿.csv", "revision": 1, "pinned": True},
+        {"id": "v2", "chat_id": "a", "series_id": "csv", "name": "计划.csv", "revision": 2},
+        {"id": "foreign", "chat_id": "b", "name": "别的对话.csv"},
+    ]
+    work.click()
+    expect(tray).to_be_visible()
+    expect(tray.locator('.zv-output')).to_have_count(1)
+    expect(tray.locator('.zv-output')).to_contain_text('计划.csv')
+    card = tray.locator("article.zv-output")
+    expect(card.locator(".zv-output-info")).to_contain_text("第 2 版")
+    # Neither native file row is in the initial snapshot. Don't offer a fake viewer.
+    expect(card.locator(".zv-preview")).to_have_count(0)
+    expect(card.locator(".zv-preview-note")).to_have_text("暂无法预览")
+    expect(card.get_by_role("button", name="下载第 2 版 计划.csv")).to_be_visible()
+    card.locator(".zv-history summary").press("Enter")
+    expect(card.get_by_role("button", name="下载第 1 版 初稿.csv")).to_be_visible()
+    expect(card).not_to_contain_text("别的对话.csv")
+    assert tray.locator('#orca-settings-entry').evaluate('a => new URL(a.href).pathname') == '/grok/settings.html'
+    page.keyboard.press("Escape")
+    expect(tray).to_be_hidden()
+    expect(work).to_be_focused()
+    fixtures["/api/library"]["artifacts"] = []
 
     def feed(kind, **data):
         page.evaluate("event => feed(event)", {"type": kind, **data})
@@ -89,12 +116,28 @@ def exercise(page):
     avatar = page.locator(".sand-chat-header__avatar .sand-agent-avatar")
     expect(avatar).to_have_attribute("data-sea-state", "waiting", timeout=900)
     expect(tide.locator('[role="status"]')).to_contain_text("你")
+    # Desktop only: the shortcut locates the request, never answers or opens its work tray.
+    lookup = tide.get_by_role("button", name="查看请求")
+    expect(lookup).to_be_visible()
+    lookup.press("Enter")
+    expect(tray).to_be_hidden()
+    expect(tide).to_have_attribute("data-mode", "waiting")
+    assert page.evaluate("""() => document.activeElement.matches(
+        '[data-row-key^="q1@"], [data-entry-id="q1"]')""")
     page.emulate_media(reduced_motion="reduce")
     page.set_viewport_size({"width": 390, "height": 844})
     assert tide.evaluate("""e => e.getAnimations({subtree:true}).length === 0 &&
       e.scrollWidth <= e.clientWidth && getComputedStyle(e).pointerEvents === 'none' &&
       e.getBoundingClientRect().bottom <= document.querySelector('.sand-prompt-shell').getBoundingClientRect().top""")
     page.get_by_role("textbox", name="提示词").fill("我的改动")
+    expect(shell).to_contain_text("我的改动")
+    work.click()
+    expect(tray.locator('.zv-progress')).to_contain_text("1 项等你处理")
+    expect(tray).not_to_contain_text("PRIVATE")
+    assert tray.evaluate("""e => {const r = e.getBoundingClientRect(); return r.left >= 0 &&
+      r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight && e.scrollWidth <= e.clientWidth;}""")
+    page.keyboard.press("Escape")
+    expect(tray).to_be_hidden()
     expect(shell).to_contain_text("我的改动")
     feed("request_closed", id="q1")
     expect(tide).to_have_attribute("data-mode", "background")
@@ -133,6 +176,6 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(channel="chrome", args=["--disable-background-networking"])
         try:
             exercise(browser.new_page(viewport={"width": 1280, "height": 800}, service_workers="block"))
-            print("PASS: Zivora tide · real desktop shell · offline event fixtures")
+            print("PASS: Zivora tide + workspace · desktop/mobile renderer · offline event fixtures")
         finally:
             browser.close()

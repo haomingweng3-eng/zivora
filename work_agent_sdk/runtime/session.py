@@ -328,6 +328,38 @@ class Session:
     async def pending(self) -> list[PendingRequest]:
         return await (await self._worker()).pending(children=True)
 
+    async def expire_approval(self, request_id: str, *, deadline_step: str, now: float) -> bool:
+        """Close one bound approval in its owning session, without inventing an answer."""
+        worker = await self._worker()
+        # Serialize against an actual answer, the same way as worker.answer().
+        async with worker.queue_lock:
+            state = await worker.state()
+            req = state.requests.get(request_id)
+            turn = state.turn
+            if (not worker.open or worker.segment is not None or turn is None or turn.phase != "parked"
+                    or req is None or not req.pending or req.turn_id != turn.id
+                    or req.type != "Approval" or req.answered_by != "user"):
+                return False
+            call = state.calls.get(req.call_id or "")
+            if call is None or call.turn_id != turn.id or call.result_id is None or not state.call_waiting(call):
+                return False
+            saved = call.steps.get(deadline_step)
+            detail = req.data.get("detail")
+            deadline = saved.get("expires") if isinstance(saved, dict) else None
+            if (type(deadline) not in (int, float) or not 0 < deadline <= now
+                    or not isinstance(detail, dict) or detail.get("expires_at") != deadline):
+                return False
+            if any(r.pending and r.id != request_id for r in call.requests) or any(not t.settled for t in call.tasks):
+                return False
+            await worker.requests.close(req, "expired")
+            await worker.complete_tool_result(
+                call.result_id, status="cancelled", error="Approval expired", error_code="approval_expired"
+            )
+            if not state.waiting_calls(turn.id) and not state.open_tasks(turn.id) and not state.pending_requests():
+                await worker.end_parked("cancelled", data={"reason": "approval_expired"})
+        worker.wake()
+        return True
+
     async def add_message(self, message: CustomMessage) -> CustomMessage:
         return await (await self._worker()).add_message(message)
 

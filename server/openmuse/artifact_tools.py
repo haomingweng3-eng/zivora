@@ -13,6 +13,21 @@ from openmuse.files import safe_name, upload_path
 from openmuse.state import app_state
 
 
+async def delivery_request_id(history, turn_id, *, worker=None):
+    """Bind a file to its initiating request, never to a coincidental later message."""
+    if worker is not None:
+        # A legacy worker session could be reused. Spawn metadata identifies
+        # only its first turn, not a later job sent to the same session.
+        first = next((m for m in await worker.history() if m.role == "user"), None)
+        if first is None or first.turn_id != turn_id:
+            return None
+        turn_id = (await worker.info()).metadata.get("_sdk_root_turn_id")
+    if not turn_id:
+        return None
+    matches = [m.id for m in history if m.role == "user" and m.turn_id == turn_id]
+    return matches[0] if len(matches) == 1 else None
+
+
 async def _source_evidence(ctx, user, row):
     # A file grant alone never grants access to the other bot's conversation.
     state = app_state()
@@ -28,6 +43,14 @@ async def _source_evidence(ctx, user, row):
             if getattr(message, "kind", None) != "openmuse.file" or message.data.get("id") != artifact_id:
                 continue
             prompt_id = message.data.get("request_message_id")
+            if not prompt_id:
+                # Old worker receipts stored session:turn:path:digest even
+                # when request_message_id was missing. Stay in this chat.
+                key = str(message.data.get("delivery_key") or "").split(":", 2)
+                if len(key) == 3 and key[0] != session.id:
+                    child = next((c for c in await session.children() if c.id == key[0]), None)
+                    if child is not None:
+                        prompt_id = await delivery_request_id(history[:index], key[1], worker=child)
             prompt = next((m for m in history[:index] if m.role == "user" and m.id == prompt_id), None)
             if prompt and prompt.text:
                 evidence["original_request_for_reference_only"] = prompt.text[:2000]

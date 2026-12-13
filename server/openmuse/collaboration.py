@@ -73,6 +73,18 @@ def visible_bot_name(user: User, bot_id: str | None, fallback: str) -> str:
     return fallback
 
 
+def public_specialty(bot: dict) -> str:
+    """Never advertise the private description copied by older desktop builds."""
+    label = bot.get("specialty") or ""
+    instructions = bot.get("instructions") or ""
+    # The old serializer used JS slice(0, 180), which counts UTF-16 code units.
+    if label and instructions.startswith(label) and (
+        label == instructions or len(label.encode("utf-16-le")) == 180 * 2
+    ):
+        return ""
+    return label
+
+
 def peer_roster(user: User, current_bot: str | None) -> list[dict]:
     capabilities = ["文档整理"]
     if user.settings.get("workspace", True):
@@ -87,7 +99,7 @@ def peer_roster(user: User, current_bot: str | None) -> list[dict]:
         chats = [chat for chat in db.chats(user.id) if chat.bot_id == bot["id"] and not chat.hidden]
         display = chats[0].title if chats else bot["name"]
         rows.append({"id": bot["id"], "name": display, "bot_name": bot["name"],
-                     "specialty": bot["specialty"] or bot["name"], "capabilities": capabilities})
+                     "specialty": public_specialty(bot) or bot["name"], "capabilities": capabilities})
     return rows[:24]
 
 

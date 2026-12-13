@@ -12,6 +12,7 @@ from openmuse.api.activity import _schedule_out
 from openmuse.api.common import own_chat
 from openmuse.auth import CurrentUser
 from openmuse.calendar_tools import _load_events
+from openmuse.collaboration import public_specialty
 from openmuse.db import User
 from openmuse.state import app_state
 
@@ -189,7 +190,9 @@ async def list_bots(user: User = CurrentUser):
 
 @router.post("/bots")
 async def create_bot(body: BotFields, user: User = CurrentUser):
-    return app_state().db.add_bot(user.id, **body.model_dump())
+    fields = body.model_dump()
+    fields["specialty"] = public_specialty(fields)
+    return app_state().db.add_bot(user.id, **fields)
 
 
 @router.patch("/bots/{bot_id}")
@@ -206,7 +209,15 @@ async def update_bot(bot_id: str, body: BotPatch, user: User = CurrentUser):
         validated = BotFields(**{**{key: current[key] for key in BotFields.model_fields}, **changes})
     except ValueError as error:
         raise HTTPException(422, "Invalid assistant name, shape or color") from error
-    updated = db.update_bot(user.id, bot_id, {key: getattr(validated, key) for key in changes})
+    changes = {key: getattr(validated, key) for key in changes}
+    if "instructions" in changes or "specialty" in changes:
+        # Drop an old mirror before editing its source, but preserve a real skill
+        # if a stale client sends another automatic copy over it.
+        if validated.specialty == current["specialty"] or (
+            validated.specialty and not public_specialty(validated.model_dump())
+        ):
+            changes["specialty"] = public_specialty(current)
+    updated = db.update_bot(user.id, bot_id, changes)
     if state.relay is not None and changes:
         state.relay.notify(user.id, "chats")
         state.relay.notify(user.id, "server-roster-changed")

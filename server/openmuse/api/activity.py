@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from work_agent_sdk import ScheduleService
 
 from openmuse import ui
-from openmuse.api.common import create_chat, open_session, own_chat, sse, with_heartbeat
+from openmuse.api.common import create_chat, current_requests, open_session, own_chat, sse, with_heartbeat
 from openmuse.auth import CurrentUser
 from openmuse.db import User
 from openmuse.state import app_state
@@ -79,7 +79,7 @@ async def activity(user: User = CurrentUser):
     async def pending_of(chat_id: str) -> list:
         try:
             session = await runner.session(chat_id)
-            return await session.pending()
+            return await current_requests(session)
         except KeyError:
             return []
 

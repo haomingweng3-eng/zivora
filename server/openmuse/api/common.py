@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import HTTPException
 from work_agent_sdk import SRT, Session, Workspace
 
+from openmuse import policy
 from openmuse.db import Chat, User
 from openmuse.resources import local_srt_binary, session_resources
 from openmuse.state import app_state
@@ -29,6 +30,30 @@ async def open_session(chat: Chat) -> Session:
         return await runner.session(chat.id)
     except KeyError:
         raise HTTPException(404, "Chat not found") from None
+
+
+def expired_approval(item) -> bool:
+    if item.type != "Approval" or item.answered_by != "user":
+        return False
+    detail = item.data.get("detail")
+    expiry = detail.get("expires_at") if isinstance(detail, dict) else None
+    return type(expiry) in (int, float) and 0 < expiry <= policy.time.time()
+
+
+async def current_requests(session: Session) -> list:
+    """Settle expired approvals on observation, including after a restart."""
+    pending = await session.pending()
+    stale = [item for item in pending if expired_approval(item)]
+    if not stale:
+        return pending
+    for item in stale:
+        # The SDK supplied the owning ID from this chat's session tree.
+        try:
+            owner = session if item.session_id == session.id else await app_state().runner.session(item.session_id)
+        except KeyError:
+            continue  # Child removed between listing and expiry.
+        await owner.expire_approval(item.id, deadline_step=policy.APPROVAL_STEP, now=policy.time.time())
+    return [item for item in await session.pending() if not expired_approval(item)]
 
 
 async def create_chat(user: User, title: str, *, hidden: bool = False, bot_id: str | None = None, metadata: dict | None = None, member_ids: list[str] | None = None) -> Chat:

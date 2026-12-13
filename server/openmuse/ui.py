@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from work_agent_sdk import PendingRequest
@@ -140,8 +141,44 @@ def activity_label(name: str, args: dict[str, Any]) -> str:
             "recall_past": "正在查找之前的对话"}.get(name, "")
 
 
+def _draft_data(row: dict | None) -> dict | None:
+    """Only a saved draft gets the separate 20,000-character body allowance."""
+    if not row or row.get("status") not in ("editable", "discarded", "sent"):
+        return None
+    draft = row.get("draft")
+    if not isinstance(draft, dict):
+        return None
+    body = draft.get("body")
+    if not isinstance(body, str) or not 0 < len(body) <= 20_000:
+        return None
+
+    def fields(value, keys):
+        return {k: value[k] for k in keys if k in value} if isinstance(value, dict) else None
+
+    data = {
+        "draft": fields(draft, ("from", "to", "cc", "bcc", "subject")),
+        "groupId": row.get("group_id"), "status": row["status"],
+        "route": fields(row.get("route"), ("platform", "providerIdentifier", "sendingAddress", "senderSource")),
+        "verified": fields(row.get("verified"), ("platform", "sendingAddress", "senderSource")),
+    }
+    if row["status"] == "editable" and (data["route"] or {}).get("senderSource") == "local_test_mailbox":
+        data["environment"] = "本机 Mailpit 测试邮箱"
+    if row["status"] == "sent" and row.get("result"):
+        data["result"] = fields(row["result"], (
+            "message_id", "mailpit_id", "recipient", "subject", "verified_readback", "internet_email_sent",
+        ))
+    # Keep the normal limit for metadata. Never present a partial recipient list.
+    card = _clip(data)
+    if not card or not card.get("draft"):
+        return None
+    card["draft"]["body"] = body
+    return card
+
+
 class Converter:
-    def __init__(self) -> None:
+    def __init__(self, *, draft_for: Callable[[str], dict | None] | None = None) -> None:
+        self.draft_for = draft_for
+        self.draft_ids: set[str] = set()
         self.calls: dict[str, dict[str, str]] = {}
         self.scheduled_turns: set[str] = set()
         self.hidden_messages: set[str] = set()
@@ -205,6 +242,15 @@ class Converter:
             }
 
         if role == "custom":
+            if message.kind == "openmuse.email_draft":
+                # A replayed old event must not re-enable an already closed card.
+                data = (_draft_data(self.draft_for(message.id))
+                        if self.draft_for and message.display and message.id not in self.hidden_messages else None)
+                if data is None:
+                    self.hidden_messages.add(message.id)
+                    return None
+                self.draft_ids.add(message.id)
+                return {**base, "kind": message.kind, "data": data, "text": ""}
             if not message.display:
                 return None
             if message.kind == "openmuse.room_prompt":
@@ -235,6 +281,9 @@ class Converter:
         if isinstance(event, MessageUpdated):
             if event.message_id in self.hidden_messages:
                 return []
+            if event.message_id.startswith("draft_") and event.message is None and event.message_id not in self.draft_ids:
+                # A cursor can start on an update without a visible source card.
+                return []
             if event.message is not None:
                 item = self.message(event.message)
                 return [{"type": "message", "message": item}] if item else []
@@ -249,7 +298,15 @@ class Converter:
                 return []
             if event.changes:
                 changes = {key: value for key, value in event.changes.items() if key in ("status", "display")}
-                if "data" in event.changes:
+                if event.message_id in self.draft_ids and self.draft_for:
+                    row = self.draft_for(event.message_id) if changes.get("display", True) else None
+                    data = _draft_data(row)
+                    if data is None:
+                        self.hidden_messages.add(event.message_id)
+                        changes.update(display=False, data={})
+                    else:
+                        changes["data"] = data
+                elif "data" in event.changes:
                     changes["data"] = _clip(event.changes["data"])
                 return [{"type": "patch", "id": event.message_id, "changes": changes}]
             return []

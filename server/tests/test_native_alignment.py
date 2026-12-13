@@ -39,7 +39,9 @@ class NativeCardAlignmentTest(unittest.TestCase):
             "draft": {"from": "a@orca.test", "to": ["b@example.com"], "subject": "s", "body": "b"},
             "groupId": "g1", "status": "editable",
         }, for_model="draft")
-        item = ui.Converter().message(message)
+        self.assertIsNone(ui.Converter().message(message))  # no authorized record
+        saved = {message.id: {"draft": message.data["draft"], "group_id": "g1", "status": "editable"}}
+        item = ui.Converter(draft_for=saved.get).message(message)
         self.assertEqual(item["kind"], "openmuse.email_draft")
         self.assertEqual(item["data"]["draft"]["to"], ["b@example.com"])
 

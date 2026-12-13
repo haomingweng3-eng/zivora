@@ -2,8 +2,10 @@
 import asyncio
 import json
 import re
+from typing import Annotated
 from urllib.parse import urlsplit
 
+from pydantic import Field
 from work_agent_sdk import AssistantMessage, CustomMessage, Deny, Hooks, ToolError, ToolResultMessage, UserMessage
 from work_agent_sdk.core.hooks import Continue, Reply
 from work_agent_sdk.models.base import ModelSettings
@@ -39,6 +41,17 @@ class WorkspaceSubagents(Subagents):
             ),
         }
         return tool
+
+    async def _message_agent(
+        self, ctx,
+        agent_id: Annotated[str, Field(description="ID of the active background worker handling this work")],
+        message: Annotated[str, Field(description="Correction, including context and constraints to preserve")],
+    ) -> str:
+        info = await self._own_background(ctx, agent_id)
+        if info.status != "open":
+            raise ToolError("This worker is closed. The revision was not sent.", code="closed")
+        await ctx.tasks.send(agent_id, message, active_only=True)
+        return f"Revision queued for {agent_id}, not yet applied. Wait for the worker's revised result."
 
     async def _dispatch(self, ctx, args):
         prompt = str(args.get("prompt") or "").strip()
@@ -131,9 +144,13 @@ class LiveWorkUpdates(Hooks):
                 "preserve completed work, and inspect existing effects before repeating actions. "
                 "The latest requirement overrides conflicting earlier constraints:\n" + item.message.text
             )
+            data = {"queue_id": item.id}
+            if item.metadata.get("_sdk_revision_for") == ctx.turn_id:
+                # This durable boundary also prevents recovery from reusing an older answer.
+                data["_sdk_revision_for"] = ctx.turn_id
             await ctx.session.add_message(CustomMessage(
                 "work.updated", id=f"update_{item.id}", turn_id=ctx.turn_id, display=False,
-                data={"queue_id": item.id}, for_model=text,
+                data=data, for_model=text,
             ))
             await ctx.session.queue.cancel(item.id)
             request.messages.append(UserMessage(text=text))

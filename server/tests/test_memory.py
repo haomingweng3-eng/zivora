@@ -39,15 +39,15 @@ class MemoryTest(unittest.IsolatedAsyncioTestCase):
         self.db = Database(self.directory / "openmuse.db")
         self.addCleanup(self.db.close)
         state = AppState(SimpleNamespace(data_dir=self.directory, mcp_memory=False, timezone="Asia/Shanghai",
-                                         app_name="Orca", local=True), self.db)
+                                         app_name="Orca", local=True, files_only=False), self.db)
         app = FastAPI()
         app.include_router(router)
         set_app_state(state)
         self.addCleanup(set_app_state, None)
         self.user = self.db.create_user("owner@example.test", "Owner", "unused")
         self.other = self.db.create_user("other@example.test", "Other", "unused")
-        self.docs = self.db.add_bot(self.user.id, "文档助手", "orb", "#44aaff")["id"]
-        self.planner = self.db.add_bot(self.user.id, "行程助手", "orb", "#44aa88")["id"]
+        self.docs = self.db.add_bot(self.user.id, "文档助手", "orb", "#76A9FA")["id"]
+        self.planner = self.db.add_bot(self.user.id, "行程助手", "orb", "#4ADE80")["id"]
         client = TestClient(app)
         client.headers["Authorization"] = f"Bearer {issue_token(self.user)}"
         self.addCleanup(client.close)
@@ -109,7 +109,7 @@ class MemoryTest(unittest.IsolatedAsyncioTestCase):
             for bot in (self.docs, self.planner):
                 session = await runner.new_session()
                 self.db.add_chat(session.id, self.user.id, "交付结果", bot_id=bot)
-                await session.send("你是干什么的？")
+                self.assertEqual((await session.send("你是干什么的？")).status, "completed")
         docs, planner = model.systems
         self.assertTrue(docs.startswith(f"You are {self.db.bot(self.user.id, self.docs)['name']},"))
         self.assertTrue(planner.startswith(f"You are {self.db.bot(self.user.id, self.planner)['name']},"))
@@ -118,6 +118,58 @@ class MemoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("先讲冲突与可选时段", docs)
         self.assertIn("先讲冲突与可选时段", planner)
         self.assertNotIn("列出处与不确定性", planner)
+
+    async def test_private_instructions_do_not_become_peer_specialties(self):
+        from openmuse.api.workspace import router as workspace_router
+
+        self.client.app.include_router(workspace_router)
+        docs = "甲：限本助手使用，先给出处。"
+        planner = "乙：限本助手使用，先讲冲突。"
+        historic = "旧版副本" + "🌊" * 92 + "结尾"
+        # Old desktop builds copied description.slice(0, 180), measured in UTF-16 units.
+        prefix = historic.encode("utf-16-le")[:360].decode("utf-16-le")
+        self.db.update_bot(self.user.id, self.docs, {"instructions": historic, "specialty": prefix})
+        explicit = "行程规划"
+        self.db.update_bot(self.user.id, self.planner, {"instructions": planner, "specialty": explicit})
+        old_client = self.client.post("/api/bots", json={
+            "name": "校对", "instructions": "丙：仅供校对", "specialty": "丙：仅供校对",
+        })
+        self.assertEqual(old_client.status_code, 200)
+        self.assertEqual(old_client.json()["specialty"], "")
+
+        model = OfflineModel()
+        agent = Agent("profile-test", model=model, instructions=instructions, hooks=[self.hooks])
+        async with Runner(agents=[agent], data_dir=self.directory / "profiles") as runner:
+            async def prompt(bot, session=None):
+                if session is None:
+                    session = await runner.new_session()
+                    self.db.add_chat(session.id, self.user.id, "任务", bot_id=bot)
+                self.assertEqual((await session.send("你的职责？")).status, "completed")
+                return session, model.systems[-1]
+
+            active, before = await prompt(self.planner)
+            self.assertIn(planner, before)
+            self.assertNotIn("旧版副本", before)
+            self.assertNotIn("丙：仅供校对", before)
+            updated = self.client.patch("/api/bots/" + self.docs, json={"instructions": docs})
+            self.assertEqual(updated.status_code, 200)
+            self.assertEqual(updated.json()["specialty"], "")
+            # A stale client must not replace a real public skill with a private profile.
+            edit = self.client.patch("/api/bots/" + self.planner, json={
+                "instructions": planner, "specialty": planner,
+            })
+            self.assertEqual(edit.status_code, 200)
+            self.assertEqual(edit.json()["specialty"], explicit)
+            _, current = await prompt(self.planner, active)
+            _, fresh = await prompt(self.planner)
+            for system in (current, fresh):
+                self.assertIn(planner, system)
+                self.assertNotIn(docs, system)
+                self.assertNotIn("旧版副本", system)
+            _, other = await prompt(self.docs)
+            self.assertIn(docs, other)
+            self.assertIn(explicit, other)
+            self.assertNotIn(planner, other)
 
     async def test_manual_correction_and_forget_win_over_replay(self):
         self.db.add_chat("chat", self.user.id, "日程", bot_id=self.planner)

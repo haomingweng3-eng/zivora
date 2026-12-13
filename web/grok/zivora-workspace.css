@@ -1,0 +1,209 @@
+/* One measured conversation lane. Keep the native virtual rows, dialog cards,
+   file viewer and prompt editor in their original DOM and stacking contexts. */
+main[data-zv-stage], .zv-work, .zv-work-trigger {
+  --zv-ink:light-dark(#17342f,#e5f2ee);
+  --zv-muted:light-dark(#556964,#a7b9b6);
+  --zv-tide:light-dark(#176c61,#90dbcd);
+  --zv-foam:light-dark(#e3f2ee,#1f3736);
+  --zv-border:light-dark(#1639341c,#bce6dc26);
+  --zv-wash:light-dark(#173d3309,#c3e5dd0d);
+  --zv-amber:light-dark(#884119,#f5b781);
+}
+@media (min-width:641px) {
+  main[data-zv-stage] {
+    --zv-lane-pad:max(24px, calc(50% - 368px));
+    --zv-paper:light-dark(#f8faf8,#141a1b);
+  }
+  main[data-zv-stage] :is(.sand-virtual-transcript, .sand-chat-input-dock):not([data-task-thread] *) {
+    padding-inline:var(--zv-lane-pad)!important;
+  }
+  main[data-zv-stage],
+  main[data-zv-stage] :is(.sand-virtual-transcript, .sand-toolbar):not([data-task-thread] *) {
+    background-color:var(--zv-paper)!important;
+  }
+  main[data-zv-stage] .sand-chat-input-dock .sand-prompt-shell:not([data-presentation=bare]) {
+    border-radius:20px!important;
+    box-shadow:0 0 0 1px var(--zv-border),0 5px 20px #091f1710!important;
+  }
+  main[data-zv-stage] .sand-chat-input-dock .sand-prompt-shell:focus-within {
+    outline:2px solid color-mix(in srgb,var(--zv-tide) 44%,transparent);
+    outline-offset:1px;
+  }
+  /* The toolbar owns native window buttons. Do not cover its reserved leading space. */
+  main[data-zv-stage] .sand-toolbar:has(.zv-work-trigger) > [data-toolbar-controls-inset] {
+    padding-inline-start:max(var(--zv-lane-pad),var(--sand-window-controls-inset,0px) + var(--sand-leading-chrome-inset,0px))!important;
+    padding-inline-end:max(var(--zv-lane-pad),var(--sand-window-controls-inset,0px))!important;
+  }
+  .sand-chat-header:has(> .zv-work-trigger) {
+    border-block-end:1px solid var(--zv-border);
+    gap:8px!important;
+  }
+  .sand-chat-header:has(> .zv-work-trigger) > span[aria-hidden=true]:empty {
+    display:none!important;
+  }
+  .sand-chat-header:has(> .zv-work-trigger) > .sand-chat-header__identity-row {
+    margin-inline:0 auto!important;
+    justify-content:flex-start!important;
+  }
+  @container sand-header (min-width:480px) {
+    .sand-chat-header:has(> .zv-work-trigger) > .sand-chat-header__identity-row::before {
+      content:"Zivora";
+      flex:none;
+      border-inline-end:1px solid var(--zv-border);
+      padding-inline-end:15px;
+      margin-inline-end:5px;
+      font:600 18px/1.1 ui-rounded,"Avenir Next",system-ui,sans-serif;
+      letter-spacing:-.65px;
+      color:var(--zv-tide);
+    }
+  }
+  main[data-zv-stage] .sand-chat-header__avatar [data-sea-state] {scale:1.16}
+  main[data-zv-stage] .sand-message-prose {line-height:1.65}
+  main[data-zv-stage] .zivora-tide:not([hidden]) {padding-inline:8px}
+  /* Only the native button receives input. The tide cannot cover the editor. */
+  main[data-zv-stage] .zivora-tide .zv-request-link {
+    -webkit-app-region:no-drag;
+    pointer-events:auto;
+    flex:none;
+    height:24px;
+    padding:0 7px;
+    border:0;
+    border-radius:7px;
+    background:transparent;
+    color:inherit;
+    font:inherit;
+    cursor:pointer;
+    text-decoration:underline;
+    text-underline-offset:3px;
+  }
+  main[data-zv-stage] .zv-request-link:hover {background:var(--zv-wash)}
+  main[data-zv-stage] .zv-request-link:focus-visible {outline:2px solid currentColor}
+}
+
+.zv-work-trigger {
+  -webkit-app-region:no-drag;
+  pointer-events:auto;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  flex:none;
+  min-height:32px;
+  padding:0 11px;
+  border:1px solid var(--zv-border);
+  border-radius:12px;
+  background:transparent;
+  color:var(--zv-ink);
+  cursor:pointer;
+  font:500 13px/1.35 system-ui,sans-serif;
+}
+body > .zv-work-trigger {
+  position:fixed; top:12px; left:12px; z-index:20;
+  background:light-dark(#fff,#202829);
+}
+.zv-work-trigger:is(:hover,[aria-expanded=true]) {background:var(--zv-foam)}
+.zv-work-symbol {
+  display:block; width:17px; height:16px;
+  background:var(--zv-tide);
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 18' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M2 6h3c2 0 2-3 4-3s2 3 4 3h5M2 12h5c2 0 2 3 4 3s2-3 4-3h3'/%3E%3C/svg%3E") center/contain no-repeat;
+}
+.zv-work-trigger[data-state=waiting] .zv-work-symbol {background:var(--zv-amber)}
+.zv-work, .zv-work * {box-sizing:border-box}
+.zv-work {
+  position:fixed; inset:var(--zv-top,60px) var(--zv-end,16px) auto auto;
+  margin:0; padding:8px; width:min(340px,calc(100vw - 24px));
+  max-height:calc(100dvh - var(--zv-top,60px) - 12px);
+  overflow:auto; overscroll-behavior:contain;
+  color:var(--zv-ink); background:light-dark(#fff,#202829);
+  border:1px solid var(--zv-border); border-radius:20px;
+  box-shadow:0 18px 70px #061c1526,0 3px 10px #061c1510;
+  font:14px/1.5 system-ui,sans-serif;
+  -webkit-app-region:no-drag;
+}
+.zv-work:not([open]), .zv-work [hidden], .zv-work-hint:empty {display:none!important}
+.zv-work::backdrop {background:#00181417}
+.zv-work header,.zv-work .zv-progress,.zv-work .zv-output {
+  display:flex; align-items:center; justify-content:space-between; gap:10px;
+}
+.zv-work header {padding:4px 4px 4px 12px}
+.zv-work h2 {margin:0; font:600 16px/1.4 system-ui}
+.zv-work h3 {margin:0; padding:0 12px 4px; color:var(--zv-muted); font:500 12px/1.5 system-ui}
+.zv-work :is(button,a,summary) {
+  color:inherit; background:transparent; cursor:pointer; border:0;
+  text-align:start; text-decoration:none; font:inherit; border-radius:10px;
+}
+.zv-work :is(button,a,summary):hover {background:var(--zv-wash)}
+.zv-work-trigger:focus-visible,.zv-work :focus-visible,
+main[data-zv-stage] :is([data-row-key],[data-entry-id])[tabindex="-1"]:focus {
+  outline:2px solid var(--zv-tide); outline-offset:2px;
+}
+.zv-work .zv-close {width:36px; height:36px; text-align:center; font:21px/1 system-ui}
+.zv-work .zv-progress {padding:10px 12px; margin:0 4px 8px; color:var(--zv-tide); background:var(--zv-foam); border-radius:12px; font-size:13px}
+.zv-work .zv-jump {flex:none; text-decoration:underline; text-underline-offset:3px; padding:5px}
+.zv-work .zv-outputs {padding:10px 0}
+.zv-work .zv-work-hint {margin:4px 12px; font-size:13px; color:var(--zv-muted)}
+.zv-work .zv-output,.zv-work .zv-link,.zv-work .zv-other summary {width:100%; padding:10px 12px}
+.zv-work .zv-output span {min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis}
+.zv-work .zv-output small {flex:none; color:var(--zv-tide); font-size:12px}
+.zv-work .zv-output:disabled {opacity:.6; cursor:progress}
+/* Only the desktop controller creates result articles. Native transcript
+   attachments and their preview dialogs remain outside this scope. */
+.zv-work article.zv-output {
+  display:block; width:auto; margin:6px 4px 0; padding:10px;
+  border:1px solid var(--zv-border); border-radius:13px;
+}
+.zv-work .zv-output-info {
+  display:grid; grid-template-columns:30px minmax(0,1fr); align-items:center; column-gap:10px;
+}
+.zv-work .zv-output-info::before {
+  content:""; grid-row:1/3; width:30px; height:34px; border-radius:6px;
+  background:linear-gradient(var(--zv-tide) 0 0) 7px 13px/16px 1.5px no-repeat,
+    linear-gradient(var(--zv-tide) 0 0) 7px 18px/16px 1.5px no-repeat,
+    linear-gradient(var(--zv-tide) 0 0) 7px 23px/10px 1.5px no-repeat,var(--zv-foam);
+  clip-path:polygon(0 0,70% 0,100% 26%,100% 100%,0 100%);
+}
+.zv-work .zv-output-info span {font-weight:550}
+.zv-work article.zv-output small {color:var(--zv-muted)}
+.zv-work .zv-output-actions,.zv-work .zv-versions > div {display:flex; align-items:center; gap:8px}
+.zv-work .zv-output-actions {margin-top:8px; justify-content:flex-end}
+.zv-work .zv-preview-note {margin-inline-end:auto}
+.zv-work article.zv-output button {
+  flex:none; padding:5px 12px; border-radius:8px; color:var(--zv-tide); font-size:13px;
+}
+.zv-work .zv-output-actions button:first-of-type {background:var(--zv-foam); font-weight:550}
+.zv-work article.zv-output button:hover {text-decoration:underline; text-underline-offset:3px}
+.zv-work article.zv-output button:disabled {opacity:.65; cursor:progress}
+.zv-work .zv-history {
+  margin-top:8px; padding-top:4px; border-top:1px solid var(--zv-border); font-size:12px;
+}
+.zv-work .zv-history summary {padding:4px 2px; color:var(--zv-muted)}
+.zv-work .zv-versions {max-height:168px; overflow:auto; padding:4px}
+.zv-work .zv-versions span {flex:1}
+.zv-work .zv-versions button {padding-inline:6px}
+.zv-work .zv-actions,.zv-work .zv-other {border-top:1px solid var(--zv-border); padding-top:4px}
+.zv-work .zv-link {display:flex; justify-content:space-between; align-items:center}
+.zv-work .zv-link::after {content:"›"; color:var(--zv-muted); font-size:16px}
+.zv-work .zv-other {font-size:13px; color:var(--zv-muted); margin-top:4px}
+
+@media (max-width:640px) {
+  .sand-chat-header:has(> .zv-work-trigger) {position:relative}
+  .sand-chat-header:has(> .zv-work-trigger) .sand-chat-header__identity-row {
+    max-inline-size:max(52px,calc(100vw - 212px))!important;
+  }
+  .zv-work-trigger,body > .zv-work-trigger {
+    position:absolute; inset-inline-start:42px; inset-block-start:10px;
+    min-height:36px; width:36px; padding:0; z-index:5;
+  }
+  body > .zv-work-trigger {position:fixed; inset-inline-start:52px}
+  .zv-work-trigger span {display:none}
+  .zv-work {inset:auto 0 0; width:100%; max-height:80dvh; padding:10px 12px max(14px,env(safe-area-inset-bottom)); border-radius:22px 22px 0 0}
+  .zv-work .zv-link,.zv-work .zv-output,.zv-work .zv-other summary {min-height:44px}
+}
+@media (prefers-reduced-motion:no-preference) {
+  .zv-work[open] {animation:zv-arrive .16s ease-out}
+  @keyframes zv-arrive {from {opacity:0; translate:0 -4px} to {opacity:1; translate:0 0}}
+}
+@media (forced-colors:active) {
+  .zv-work-symbol {background:ButtonText; forced-color-adjust:none}
+  .zv-work-trigger,.zv-work {border-color:ButtonText}
+}

@@ -105,18 +105,45 @@ def watch_links(text: str) -> list[str]:
     return list(dict.fromkeys(link.rstrip(",") for link in WATCH_LINK.findall(text)))
 
 
+_PAGE = r"(?:网页|页面|官网|网站|公告|网址|链接)"
+_PAGE_REF = re.compile(rf"(?:这页|(?:这[个条则]?|(?:上面|刚才)(?:的|那[个条则]?)?){_PAGE})")
+_PAGE_LABEL = re.compile(rf"(?:{_PAGE_REF.pattern}|(?:这是|这个是|以下是)?{_PAGE}(?:地址|链接)?)")
+_WATCH_FILTER = re.compile(WATCH_CONDITION.pattern + "我?")
+_SEPARATORS = " \t\r\n，,。：:；;！!"
+
+
+def _single_page(target: str) -> str | None:
+    """A bare URL or a page label and URL, not a link embedded in another request."""
+    links = watch_links(target)
+    if len(links) != 1:
+        return None
+    before, _, after = target.partition(links[0])
+    label = before.strip(_SEPARATORS)
+    if after.strip(_SEPARATORS) or (label and not _PAGE_LABEL.fullmatch(label)):
+        return None
+    return links[0]
+
+
 async def register_followup(ctx, user, message: UserMessage, timezone: str) -> Reply | None:
     text = message.text.strip()
-    if not FOLLOW_UP.match(text):
+    intent = FOLLOW_UP.match(text)
+    if not intent:
         return None
-    links = watch_links(text)
-    if not links and re.search(r"这[个条]|刚才|上面", text):
-        history = [item for item in await ctx.session.history() if isinstance(item, UserMessage) and item.id != message.id]
-        links = next((found for item in reversed(history[-8:]) if (found := watch_links(item.text))), [])
-    if len(links) != 1:
-        return Reply("把要持续关注的公告链接发给我。你也可以指定看到哪句话才提醒。")
+    # This shortcut schedules real work. Defer to ordinary reasoning if any
+    # instruction remains that the narrow page watcher cannot represent.
+    target = WATCH_TOPIC.sub("", text[intent.end():], count=1)
+    target = _WATCH_FILTER.sub("", target, count=1).strip(_SEPARATORS)
+    if _PAGE_REF.fullmatch(target):
+        # A repeated identical request may reuse its target. Never search past
+        # another user turn for an unrelated URL.
+        history = await ctx.session.history()
+        target = next((m.text.strip() for m in reversed(history)
+                       if isinstance(m, UserMessage) and m.id != message.id and m.text.strip() != text), "")
+    link = _single_page(target)
+    if not link:
+        return None
     try:
-        address = check_url(links[0])
+        address = check_url(link)
     except ValueError as error:
         return Reply(str(error))
     if not user.settings.get("watch", True) or not user.settings.get("browser", True):

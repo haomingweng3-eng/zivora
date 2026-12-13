@@ -53,7 +53,7 @@ from openmuse.mail_tools import test_mail_toolsets
 from openmuse.email_tools import draft_email, revise_email
 from openmuse.domestic_tools import booking_links, map_route, search_places
 from openmuse.ecosystem_tools import feizhu_links, meeting_minutes
-from openmuse.artifact_tools import find_saved_artifacts, load_saved_artifact
+from openmuse.artifact_tools import delivery_request_id, find_saved_artifacts, load_saved_artifact
 from openmuse.local_files import read_mac_file
 from openmuse.memory_tools import CREDENTIAL, extract_user_memory, forget_memory, list_memories, memory_prompt, record_work_log, relevant_memories, save_memory, search_work_log
 from openmuse.api.connectors import tool_connector
@@ -829,14 +829,19 @@ async def share_file(
                         raise ToolError("For a renamed revision retry with revision_of set to the loaded artifact ID. "
                                         "For a separate new document pass revision_of='new'.", code="revision_required")
                     break
+        # A worker's turn ID belongs to its own session, not the destination chat.
+        # A parent reporting an agent result can also be on a continuation turn.
+        source_turn = ctx.turn_id
+        if ctx.parent_id is None and ctx.turn and ctx.turn.source == "agent":
+            source_turn = ctx.turn.metadata.get("_sdk_root_turn_id") or source_turn
+        prompt_id = await delivery_request_id(
+            history, source_turn, worker=ctx.session if ctx.parent_id is not None else None,
+        )
         saved = await ctx.step(
             "save", lambda: save_upload(user.id, name, data, chat_id=ctx.root_id,
                                         mime=guess_mime(name, data), from_agent=True,
                                         source_path=normalized_path, revision_of=revision_of if revision_of != "new" else "")
         )
-        requests = [m for m in history if isinstance(m, UserMessage)]
-        prompt_id = requests[0].id if len(requests) == 1 else next(
-            (m.id for m in requests if m.turn_id == ctx.turn_id), None)
         sender = destination if ctx.parent_id is not None else ctx
         preview = cards.file_preview(
             artifact_id=saved["id"], name=saved["name"], mime=saved["mime"], size=saved["size"],
@@ -1310,8 +1315,8 @@ Speak like a capable, down-to-earth human assistant—direct, concise, and helpf
 - When a result is tabular or longer than about 15 lines, publish the complete set as a file in this conversation and summarize only the few rows that matter; never truncate a result list to fit chat.
 - Before publishing a list, reconcile it with the total the page or source states (e.g. "共 N 个车次"). If your rows are fewer, keep paging or scrolling until they match, or say exactly which range you covered. Never present a partial list as complete.
 - For ongoing work, the conversation shows a short opening acknowledgement. Continue with the work and speak when there is a question, a material change, or a verified result. Background completion arrives as `agent.result` in this same conversation. Summarize what was verified and link to the delivered files.
-- When a requested file exists but no successful share is reported, ask the same worker to deliver the existing file before marking the task complete. A workspace path is not an attachment.
-- When an active worker is already handling the work, use `list_agents` to locate the corresponding worker and `message_agent` to send the correction with context. Workers remain available after finishing, so use the same worker to revise the same files. Close abandoned work with `close_agent`. Distinguish unrelated requests rather than silently replacing the original goal.
+- When a requested file exists but no successful share is reported, ask the active worker to deliver the existing file before marking the task complete. A workspace path is not an attachment.
+- When an active worker is already handling the work, use `list_agents` to locate the corresponding worker and `message_agent` to send the correction with context. A queued correction is not proof of completion. If the worker has finished, do not claim the correction was applied or silently restart it. Treat an explicit later revision as a new request using the existing work. Close abandoned work with `close_agent`. Distinguish unrelated requests rather than silently replacing the original goal.
 - A background worker shares your user's computer, files and authorization. Concurrent workers must not edit the same file or drive the same browser workflow independently; keep dependent computer actions with the existing worker. Ask for takeover only when the user is actually needed.
 
 - Say the browser is open or the query has begun after a successful browser action confirms it. For a website task, use the connection status below to distinguish a computer that has never been connected, a disconnected computer, and a page error on an online computer. Retain the task details the user already provided.

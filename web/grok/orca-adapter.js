@@ -34,10 +34,18 @@
   let account;
   let getSession;
   let watched;
+  // Owner of the foreground route, even when the selected bot has no chat yet.
+  // A route may outlive its SSE connection; a connection must not outlive the route.
+  let selection;
+  let workspace;
   let selectedHandoff;
   let firstChat;
   let initialSelection = false;
   let notifications;
+  function activeIn(rows, fallback = null) {
+    const active = watched?.agentId ?? selection?.agentId;
+    return rows.some(row => row.id === active) ? active : fallback;
+  }
   function subscribeAccount() {
     if (notifications) return;
     const endpoint = url('/api/events');
@@ -53,7 +61,7 @@
         try {
           acknowledgeVisible(watched);
           const updated = await roster();
-          publish('agents', { agents: updated, activeAgentId: watched?.agentId ?? null });
+          publish('agents', { agents: updated, activeAgentId: activeIn(updated) });
         } catch (error) { console.info('[orca] unread:', error.message); }
       }
       if (type === 'activity' && watched) {
@@ -140,7 +148,7 @@
       ...(args.name && { name: args.name }),
       ...(shape && { shape: legacyShapes.get(shape) ?? shape }),
       ...(color && { color: colors[color] ?? color }),
-      ...(typeof args.description === 'string' && { instructions: args.description, specialty: args.description.slice(0, 180) }),
+      ...(typeof args.description === 'string' && { instructions: args.description }),
     };
   }
 
@@ -223,7 +231,9 @@
 
   if (typeof window !== 'undefined') {
     window.__orcaDebug = {
-      pending: () => [...pendingRequests.entries()].map(([id, item]) => ({
+      pending: () => [...pendingRequests.entries()]
+        .filter(([id, item]) => watched?.requests.has(id) && item.chatId === watched.chatId)
+        .map(([id, item]) => ({
         id, chatId: item.chatId, type: item.request?.type,
         options: (item.request?.data?.options ?? []).map(o => o?.label),
         multi: item.request?.data?.multi_select === true,
@@ -420,7 +430,8 @@
   }
 
   function publishTranscript(current) {
-    if (watched === current) syncTide();
+    if (watched !== current) return;
+    syncTide();
     const state = currentTranscript(current);
     publish('transcript', { type: 'snapshot', activeAgentId: current.agentId, entries: state.entries });
   }
@@ -655,10 +666,11 @@
     if (current.lastResync && now - current.lastResync < 4000) return;
     current.lastResync = now;
     const { agentId, chatId } = current;
-    try { current.source?.close(); } catch {}
-    watched = null;
-    syncTide();
-    setTimeout(() => { if (!watched) watch(agentId, chatId).catch(() => {}); }, 400);
+    const owner = selection;
+    detachWatch();
+    setTimeout(() => {
+      if (!watched && owner === selection) watch(agentId, chatId).catch(() => {});
+    }, 400);
   }
 
   function setActivity(current, phase, activity) {
@@ -832,6 +844,11 @@
   }
 
   function syncTide(mode = tideMode(watched)) {
+    const line = renderTide(mode);
+    workspace?.sync(watched, mode, line);
+  }
+
+  function renderTide(mode) {
     const dock = document.querySelector('main.sand-chat .sand-chat-input-dock');
     if (!dock) return;
     let line = dock.querySelector('.zivora-tide');
@@ -858,8 +875,10 @@
     const extra = count > 1 ? '· ' + count + ' 项' : '';
     if (line.dataset.mode !== mode) line.dataset.mode = mode;
     if (line.firstChild.textContent !== label) line.firstChild.textContent = label;
-    if (line.lastChild.textContent !== extra) line.lastChild.textContent = extra;
+    // The optional desktop navigation button is a sibling, not a live announcement.
+    if (line.children[1].textContent !== extra) line.children[1].textContent = extra;
     if (line.hidden) line.hidden = false;
+    return line;
   }
 
   function syncSidebarSleeping() {
@@ -953,12 +972,22 @@
   document.addEventListener('scroll', () => acknowledgeVisible(watched), true);
   document.addEventListener('visibilitychange', () => acknowledgeVisible(watched));
 
+  function detachWatch() {
+    const previous = watched;
+    watched = null;
+    previous?.cancelInitial?.();
+    clearTimeout(previous?.statusTimer);
+    clearTimeout(previous?.peerTimer);
+    previous?.source?.close();
+    // Detach only the view. Do not stop the job or answer its pending requests.
+    syncTide();
+    renderRoutineSummary();
+  }
+
   async function watch(agentId, chatId) {
     if (new URLSearchParams(location.search).has('debug')) console.info('[orca] watch', agentId, chatId, 'cached:', watched?.chatId);
     if (watched?.agentId === agentId && watched.chatId === chatId) return watched.initial;
-    watched?.cancelInitial?.();
-    clearTimeout(watched?.statusTimer);
-    watched?.source?.close();
+    if (watched) detachWatch();
     const chat = agents.get(agentId)?.chat;
     const current = { agentId, chatId, eventCount: 0, workers: new Map(), messages: new Map(), requests: new Map(), artifacts: [], acknowledged: new Set(),
       viewBoundary: chat?.proactive_unread ? (chat.unread_since || chat.updated_at) * 1000 - 1 : null };
@@ -977,7 +1006,6 @@
           if (!current.ready) {
             clearTimeout(initialTimer);
             source.close();
-            if (watched === current) watched = null;
             reject(new Error('Orca conversation stream disconnected'));
           } else if (watched === current) {
             setActivity(current, 'idle');
@@ -991,7 +1019,7 @@
               }
               setTimeout(() => {
                 if (watched !== current) return;
-                watched = null;
+                detachWatch();
                 watch(agentId, chatId).then(() => {
                   const next = watched;
                   if (next && next.notice?.id === 'connection-' + chatId) {
@@ -1057,6 +1085,10 @@
               if (data.message.room_prompt) reconcileActivity(current);
               trackWorker(current, data.message);
               current.messages.set(data.message.id, data.message);
+              if (data.message.kind === 'openmuse.file' ||
+                  (data.message.role === 'assistant' && data.message.files?.length)) {
+                workspace?.refresh(current);
+              }
               if (data.message.role === 'assistant' && data.message.text) {
                 updateRowPreview(current.agentId, data.message.text);
               }
@@ -1126,7 +1158,7 @@
         };
       });
     })().catch(error => {
-      if (watched === current) watched = null;
+      if (watched === current) detachWatch();
       throw error;
     });
     return current.initial;
@@ -1239,23 +1271,42 @@
       const chat = agents.get(id)?.chat;
       if (!chat) return { entries: [], nextBeforeSeq: null };
       const current = watched;
-      if (current?.chatId === chat.id) return current.initial.then(() => currentTranscript(current));
+      if (current?.chatId === chat.id) {
+        await current.initial;
+        return watched === current ? currentTranscript(current) : { entries: [], nextBeforeSeq: null };
+      }
       const { artifacts } = await json('/api/library?chat_id=' + encodeURIComponent(chat.id));
       return readTranscript(chat.id, artifacts);
     },
     async openAgentTail(args) {
       const agentId = args.id ?? args.agentId;
       const chat = agents.get(agentId)?.chat;
-      if (chat) {
-        const state = await computerStatus({ agentId });
-        publish('forever-box', state);
+      if (selection?.agentId !== agentId) selectedHandoff = undefined;
+      const owner = selection = { agentId };
+      const empty = { entries: [], nextBeforeSeq: null };
+      if (!chat) {
+        detachWatch();
+        return empty;
       }
-      if (!chat) return { entries: [], nextBeforeSeq: null };
-      return watch(agentId, chat.id);
+      // Select synchronously. A slow or offline computer must never gate the
+      // conversation, or steal it back from a more recent selection.
+      const initial = watch(agentId, chat.id);
+      const view = watched;
+      computerStatus({ agentId }).then(state => {
+        if (selection === owner && watched === view) publish('forever-box', state);
+      }).catch(() => { /* Device status can be retried independently. */ });
+      try {
+        const result = await initial;
+        return watched === view ? result : empty;
+      } catch (error) {
+        if (selection !== owner) return empty;
+        throw error;
+      }
     },
     async sendPrompt(args) {
       const { agentId, clientNonce, prompt } = args;
       if (accepted.has(clientNonce)) return accepted.get(clientNonce);
+      const owner = selection;
       // Reserve the nonce before watch() or chat creation can yield.
       const promise = Promise.resolve().then(async () => {
         const agent = agents.get(agentId);
@@ -1263,7 +1314,9 @@
         if (!agent.chat) {
           agent.chat = await json('/api/chats', 'POST', { title: agent.bot.name, bot_id: agent.bot.id });
         }
-        await watch(agentId, agent.chat.id);
+        // Creating a chat can finish after the user has selected another agent.
+        // Send to the intended recipient, but don't switch the foreground back.
+        if (selection === owner && (!owner || owner.agentId === agentId)) await watch(agentId, agent.chat.id);
         const pending = { nonce: clientNonce, text: prompt.trim() };
         pendingSends.set(agent.chat.id, pending);
         return json(chatPath(agent.chat.id) + '/messages', 'POST', { text: prompt,
@@ -1272,7 +1325,7 @@
             const echoEntryId = result.message_id ?? pending.messageId;
             if (echoEntryId) noncesByMessage.set(echoEntryId, clientNonce);
             const current = watched;
-            if (current?.agentId === agentId) publishTranscript(current);
+            if (current?.agentId === agentId && current.chatId === agent.chat.id) publishTranscript(current);
             if (pendingSends.get(agent.chat.id) === pending) pendingSends.delete(agent.chat.id);
             return { accepted: true, status: 'accepted', clientNonce, echoEntryId };
           });
@@ -1312,12 +1365,9 @@
           }
           for (const [key, row] of agents) {
             if (deleteBots ? row.bot?.id !== botId : row.chat?.id !== chatId) continue;
+            if (selection?.agentId === key) selection = undefined;
             if (watched?.agentId === key || (row.chat && watched?.chatId === row.chat.id)) {
-              watched.cancelInitial?.();
-              clearTimeout(watched.statusTimer);
-              watched.source?.close();
-              watched = null;
-              syncTide();
+              detachWatch();
             }
             agents.delete(key);
             sleepingAgents.delete(key);
@@ -1330,9 +1380,7 @@
       if (ok) {
         try {
           const updated = await roster();
-          const nextActive = (watched?.agentId && updated.some(a => a.id === watched.agentId))
-            ? watched.agentId
-            : (updated[0]?.id ?? null);
+          const nextActive = activeIn(updated, updated[0]?.id);
           publish('agents', { agents: updated, activeAgentId: nextActive });
         } catch {}
       }
@@ -1346,7 +1394,8 @@
     },
     async submitUserForm({ agentId, entryId, values, formValues, fieldValues, value }) {
       const pending = pendingRequests.get(entryId);
-      if (!pending || pending.request.type !== 'AskForm') return false;
+      if (!pending || pending.request.type !== 'AskForm' || pending.chatId !== watched?.chatId ||
+          !watched?.requests.has(entryId)) return false;
       let submitted = values ?? formValues ?? fieldValues ?? value ?? {};
       if (typeof submitted === 'string') {
         try { submitted = JSON.parse(submitted); } catch {}
@@ -1376,8 +1425,9 @@
     },
     async respondToRequest({ requestId, decision }) {
       const pending = pendingRequests.get(requestId);
-      const chatId = pending?.chatId ?? watched?.chatId;
-      if (!requestId || !chatId) return { ok: false };
+      const chatId = watched?.chatId;
+      if (!requestId || !chatId || !watched.requests.has(requestId) ||
+          (pending && pending.chatId !== chatId)) return { ok: false };
       const answer = { approved: decision !== 'deny', remember: decision === 'always' };
       await json(chatPath(chatId) + '/requests/' + encodeURIComponent(requestId), 'POST', { value: answer });
       if (watched?.chatId === chatId) {
@@ -1389,7 +1439,8 @@
     },
     async respondToWidget({ agentId, entryId, value }) {
       const pending = pendingRequests.get(entryId);
-      if (!pending || agents.get(agentId)?.chat?.id !== pending.chatId) return null;
+      if (!pending || agents.get(agentId)?.chat?.id !== pending.chatId ||
+          pending.chatId !== watched?.chatId || !watched?.requests.has(entryId)) return null;
       if (pending.request.type === 'AskForm') {
         let submitted = value;
         if (typeof submitted === 'string') {
@@ -1587,12 +1638,13 @@
 
   async function download(path, name) {
     const response = await file(path);
-    if (!response) return;
+    if (!response) return false;
     const link = document.createElement('a');
     link.href = URL.createObjectURL(await response.blob());
     link.download = name ?? fileNames.get(path) ?? '文件';
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    return true;
   }
 
   let deletingTitle = null;
@@ -1672,7 +1724,7 @@
         try {
           await json('/api/bots/' + encodeURIComponent(botId), 'PATCH', { name: next.trim() });
           const updated = await roster();
-          publish('agents', { agents: updated, activeAgentId: watched?.agentId ?? updated[0]?.id ?? null });
+          publish('agents', { agents: updated, activeAgentId: activeIn(updated, updated[0]?.id) });
         } catch (error) { console.warn('[orca] rename failed', error); }
       });
     }
@@ -1680,7 +1732,7 @@
       item('标为已读', async () => {
         closeOrcaMenu();
         try { await json(chatPath(chatId) + '/read', 'POST', {}); } catch {}
-        await roster().then(updated => publish('agents', { agents: updated, activeAgentId: watched?.agentId ?? updated[0]?.id ?? null })).catch(() => {});
+        await roster().then(updated => publish('agents', { agents: updated, activeAgentId: activeIn(updated, updated[0]?.id) })).catch(() => {});
       });
     }
     item('复制对话 ID', async () => {
@@ -1816,6 +1868,7 @@
     let routines = [];
     try {
       const data = await json('/api/routines');
+      if (chatId && chatId !== watched?.chatId) return;
       refreshRoutineSummary(watched, data.routines);
       routines = (data.routines ?? []).filter(r => !chatId || r.chat_id === chatId);
     } catch { toast('例行任务加载失败，请重试'); return; }
@@ -1961,113 +2014,19 @@
     return { outcome: () => outcome, cause: () => cause, startedAt };
   })();
 
-  // 左下角附加入口统一容器：避免与官方自带的「连接应用」「例行任务」按钮重叠
-  (() => {
-    const ensureDock = () => {
-      let dock = document.getElementById('orca-dock');
-      if (dock) return dock;
-      dock = document.createElement('div');
-      dock.id = 'orca-dock';
-      const menu = document.createElement('details');
-      const toggle = document.createElement('summary');
-      toggle.textContent = '•••';
-      toggle.setAttribute('aria-label', '更多工具');
-      menu.id = 'orca-tools';
-      const style = document.createElement('style');
-      style.textContent = `
-        #orca-tools {position:fixed;top:14px;left:12px;z-index:1000}
-        #orca-tools summary {cursor:pointer;list-style:none;text-align:center;width:32px;line-height:32px;border-radius:50%;background:light-dark(#eee,#242424)}
-        #orca-tools summary::-webkit-details-marker {display:none}
-        #orca-tools #orca-dock {display:grid;gap:4px;margin-top:6px;padding:6px;border-radius:14px;background:light-dark(#fff,#242424);box-shadow:0 4px 24px #0003}
-        #orca-tools #orca-dock a {position:static!important;color:inherit!important;border:none!important;background:transparent!important}
-        #orca-tools #orca-dock a:hover {background:#8883!important}
-        @media(max-width:800px){#orca-tools{left:54px;top:12px}}
-      `;
-      menu.append(toggle, dock);
-      document.addEventListener('click', event => {
-        if (!toggle.contains(event.target)) menu.open = false;
-      });
-      document.head.appendChild(style);
-      document.body.appendChild(menu);
-      return dock;
-    };
-    window.__orcaDock = ensureDock;
-    if (document.body) ensureDock();
-    else document.addEventListener('DOMContentLoaded', ensureDock, { once: true });
-  })();
-
-  // 自研前端原型入口（虚拟滚动 + 扁平消息块 + GFM 渲染，见 ORCA_FRONTEND_SPEC.md）
-  (() => {
-    const mount = () => {
-      if (document.getElementById('orca-proto-entry')) return;
-      const link = document.createElement('a');
-      link.id = 'orca-proto-entry';
-      Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
-        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
-        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
-      link.href = new URL('./chat-proto.html', location.href).href;
-      link.target = '_blank';
-      link.rel = 'noopener';
-      link.textContent = '原型';
-      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
-    };
-    if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  })();
-
-  // 设置入口（汇总电脑状态/用量/通知/团队/插件/画面权限）
-  (() => {
-    const mount = () => {
-      if (document.getElementById('orca-settings-entry')) return;
-      const link = document.createElement('a');
-      link.id = 'orca-settings-entry';
-      Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
-        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
-        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
-      link.href = new URL('./settings.html', document.baseURI).href;
-      link.textContent = '设置';
-      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
-    };
-    if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  })();
-
-  // 实时画面入口：noVNC 连接到工作电脑（链路见 GROK_VNC_LIVE.md）。
-  (() => {
-    const mount = () => {
-      if (document.getElementById('orca-screen-entry')) return;
-      const link = document.createElement('a');
-      link.id = 'orca-screen-entry';
-      Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
-        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
-        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
-      link.href = new URL('./screen.html', location.href).href + '?ws=' + encodeURIComponent(location.origin.replace(/^http/, 'ws').replace(/:(\d+)$/, ':6081'));
-      link.target = '_blank';
-      link.rel = 'noopener';
-      link.textContent = '画面';
-      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
-    };
-    if (document.body) mount();
-    else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  })();
-
-  // 资料库入口：官方渲染器的侧栏不便改，这里在左下角挂一个轻量入口。
-  (() => {
-    const mount = () => {
-      if (document.getElementById('orca-library-entry')) return;
-      const link = document.createElement('a');
-      link.id = 'orca-library-entry';
-      link.href = new URL('./library.html', location.href).href;
-      link.textContent = '资料库';
-      Object.assign(link.style, {
-        position: 'fixed', left: '12px', bottom: '12px', zIndex: '999998',
-        padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
-        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
-        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none',
-      });
-      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
-    };
-    if (document.body) mount();
-    else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  })();
+  // Keep the navigation on the actual conversation, not in a floating app-wide menu.
+  // The transcript and all approval actions stay owned by the renderer.
+  function mountWorkspace() {
+    if (!window.ZivoraWorkspace || workspace) return;
+    workspace = window.ZivoraWorkspace.mount({
+      readOutputs: async id => (await json('/api/library?chat_id=' + encodeURIComponent(id))).artifacts,
+      saveOutput: item => download(filePath(item), item.name),
+      openRoutines: id => openRoutineSheet(id),
+    });
+    syncTide();
+  }
+  if (document.body) mountWorkspace();
+  else document.addEventListener('DOMContentLoaded', mountWorkspace, { once: true });
 
   // 主动预热登录：官方渲染器首帧就要账户信息，等业务请求触发 session() 已经太晚。
   // 这里先跑一次（内部有 getSession 缓存，不会重复登录），拿到 token 后写 localStorage。

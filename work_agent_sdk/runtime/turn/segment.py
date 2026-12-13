@@ -59,6 +59,7 @@ class Segment:
         self.info = TurnInfo(id=turn_id, phase=phase)
         self.hooks = HookChain(worker)
         self.shutdown = False
+        self.accepting_updates = True
         self.usage = Usage()
         self.running_calls: dict[str, str] = {}
         self.native_data: Any = None
@@ -159,11 +160,27 @@ class Segment:
 
     async def _finish(self, status: str, error: ErrorInfo | None) -> TurnResult:
         worker = self.worker
+        unapplied = False
+        if worker.record.parent_id is not None:
+            # A stopped, budget-limited or failed turn must not turn a queued
+            # amendment into a second job. Never manufacture a successful result.
+            async with worker.queue_lock:
+                self.accepting_updates = False
+                for item in await worker.queued_items():
+                    if item.metadata.get("_sdk_revision_for") == self.turn_id:
+                        await worker.dequeue(item)
+                        unapplied = True
+            if unapplied and status in ("completed", "waiting"):
+                status = "rejected"
+                error = ErrorInfo(code="revision_unapplied", message="A queued revision was not applied. Do not use the earlier result as revised.")
         if status != "waiting":
             # The turn already has a final result: also clean up whatever it's still waiting on (cleanup on stop happens here too)
             await worker.end_waits(self.turn_id, "unanswered" if status == "cancelled" else "cancelled")
 
         result = await self.build_result(status, error)
+        if unapplied:
+            result.text = ""
+            result.data = {"revision_applied": False}
         await worker.append(TurnEnded(result=result, turn_id=self.turn_id))
         await worker.lifecycle.notify("turn_ended", await worker.session_ref(), result)
         return result
@@ -173,12 +190,19 @@ class Segment:
         state = await worker.state()
         text = ""
         data: Any = None
+        revised = answered = False
         for message_id in reversed(state.completion_order):
             message = state.by_id[message_id]
             if message.turn_id != self.turn_id:
                 continue
+            if (isinstance(message, CustomMessage) and isinstance(message.data, dict)
+                    and message.data.get("_sdk_revision_for") == self.turn_id):
+                # Only evidence after the most recent revision can answer it.
+                revised = True
+                break
             if not text and isinstance(message, AssistantMessage) and message.status == "completed" and message.text:
                 text = message.text
+                answered = not message.tool_calls and bool(text.strip())
             if (
                 data is None
                 and isinstance(message, ToolResultMessage)
@@ -187,8 +211,15 @@ class Segment:
             ):
                 data = message.data
 
-        if data is None and self.has_native_data:
+        if data is None and self.has_native_data and (not revised or answered):
             data = self.native_data
+        if revised and status != "waiting" and (status != "completed" or not answered and data is None):
+            if status == "completed":
+                status = "rejected"
+                error = ErrorInfo(code="revision_unverified", message=(
+                    "The worker returned no revised result. Do not report an older answer as the revision."
+                ))
+            text, data = "", {"revision_verified": False}
 
         pending = await worker.pending(children=True) if status == "waiting" else []
         return TurnResult(
@@ -332,11 +363,17 @@ class Segment:
             if not await self._accept_output(message):
                 continue
 
+            # Seal before the last hook checks its inbox. A sender either
+            # commits under this same lock first, or gets a truthful refusal.
+            if worker.record.parent_id is not None:
+                async with worker.queue_lock:
+                    self.accepting_updates = False
             decision = await self.hooks.first_result("before_turn_end", self.new_context(), message)
             if isinstance(decision, Deny):
                 raise TurnRejected(decision.error_info())
             if isinstance(decision, Continue) and (await worker.state()).turns[self.turn_id].continues < MAX_CONTINUES:
                 await self._add_completed(CustomMessage(CONTINUE_KIND, display=False, for_model=decision.prompt))
+                self.accepting_updates = True
                 continue
             return "completed"
 
