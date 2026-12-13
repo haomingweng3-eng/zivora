@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import urllib.parse
 from typing import Annotated, Any
 
@@ -225,66 +226,92 @@ def _base_place(query: str) -> str:
     return " ".join(base.split()).strip() or query
 
 
-async def _overpass_near(lat: float, lon: float, intent: str, limit: int) -> list[dict[str, Any]]:
-    radius = 3000
-    if intent == "food":
-        selector = 'node(around:{r},{lat},{lon})[amenity~"^(restaurant|cafe|fast_food|bar|pub)$"]'
-    elif intent == "mall":
-        selector = 'node(around:{r},{lat},{lon})[shop~"^(mall|department_store|supermarket)$"]'
-    else:
-        selector = 'node(around:{r},{lat},{lon})[tourism~"^(attraction|museum|viewpoint|theme_park|zoo)$"]'
-    statement = selector.format(r=radius, lat=lat, lon=lon)
-    query = f"[out:json][timeout:20];({statement};);out center {max(limit * 4, 20)};"
-    mirrors = [
-        "https://overpass-api.de/api/interpreter",
-        "https://overpass.kumi.systems/api/interpreter",
-        "https://overpass.private.coffee/api/interpreter",
-    ]
-    payload = None
+def _valid_point(lon: Any, lat: Any) -> bool:
+    return (type(lon) in (int, float) and -180 <= lon <= 180
+            and type(lat) in (int, float) and -90 <= lat <= 90)
+
+
+def _label(value: Any) -> str:
+    return " ".join(value.split())[:120] if isinstance(value, str) else ""
+
+
+async def _overpass_near(lat: float, lon: float, limit: int) -> list[dict[str, Any]]:
+    query = f'[out:json][timeout:20];node(around:3000,{lat},{lon})[amenity=restaurant];out 40;'
     async with httpx.AsyncClient(timeout=25, trust_env=False, headers={"User-Agent": UA}) as client:
-        for mirror in mirrors:
-            try:
-                response = await client.post(mirror, data={"data": query})
-                response.raise_for_status()
-                payload = response.json()
-                break
-            except Exception:
-                continue
-    if payload is None:
+        response = await client.post(OVERPASS, data={"data": query})
+        response.raise_for_status()
+        payload = response.json()
+    if not isinstance(payload, dict) or payload.get("remark") or not isinstance(payload.get("elements"), list):
         return []
     items = []
-    for element in payload.get("elements") or []:
-        tags = element.get("tags") or {}
-        name = tags.get("name") or tags.get("name:zh") or ""
-        if not name:
+    seen = set()
+    for node in payload["elements"]:
+        if not isinstance(node, dict) or node.get("type") != "node":
             continue
-        center = element.get("center") or {}
-        elat = element.get("lat") or center.get("lat")
-        elon = element.get("lon") or center.get("lon")
-        if elat is None or elon is None:
+        tags, key = node.get("tags"), node.get("id")
+        if not isinstance(tags, dict) or tags.get("amenity") != "restaurant":
             continue
-        kind = "food" if intent == "food" else "place"
+        name = _label(tags.get("name:zh")) or _label(tags.get("name"))
+        x, y = node.get("lon"), node.get("lat")
+        if not name or type(key) is not int or key <= 0 or key in seen or not _valid_point(x, y):
+            continue
+        # Discard out-of-area nodes even in a malformed provider response.
+        h = (math.sin(math.radians(y - lat) / 2) ** 2 + math.cos(math.radians(lat))
+             * math.cos(math.radians(y)) * math.sin(math.radians(x - lon) / 2) ** 2)
+        if h > math.sin(3000 / (2 * 6371000)) ** 2:
+            continue
+        seen.add(key)
+        street = _label(tags.get("addr:street"))
+        address = " ".join(filter(None, (street, _label(tags.get("addr:housenumber"))))) if street else ""
         items.append({
-            "id": f"osm-{element.get('id')}",
-            "name": name,
-            "address": tags.get("addr:street") or tags.get("addr:city") or "",
-            "mapsUrl": "https://uri.amap.com/marker?" + urllib.parse.urlencode(
-                {"position": f"{elon},{elat}", "name": name, "src": "orca", "coordinate": "wgs84", "callnative": "0"}),
-            "primaryType": tags.get("amenity") or tags.get("tourism") or tags.get("shop") or "poi",
-            "category": {"kind": kind, "type": tags.get("amenity") or tags.get("tourism") or "poi"},
-            "note": " · ".join(x for x in (tags.get("cuisine"), tags.get("opening_hours")) if x) or "OpenStreetMap",
-            "attribution": "OpenStreetMap",
+            "id": f"osm-{key}", "name": name, "address": address,
+            "mapsUrl": f"https://www.openstreetmap.org/node/{key}",
+            "primaryType": "restaurant", "category": {"kind": "food", "type": "restaurant"},
+            "note": _label(tags.get("cuisine")), "attribution": "OpenStreetMap contributors",
         })
         if len(items) >= limit:
             break
     return items
 
 
+async def _restaurants(ctx, base: str, limit: int) -> str:
+    if not base or _detect_intent(base) or base in {"我", "这里", "当前位置"}:
+        raise ToolError("请先指定附近的地标或地址。", code="place_not_found")
+    try:
+        async with httpx.AsyncClient(timeout=20, trust_env=False, headers={"User-Agent": UA}) as client:
+            response = await client.get(GEOCODER, params={"q": base, "limit": 1})
+            response.raise_for_status()
+            payload = response.json()
+        features = payload.get("features") if isinstance(payload, dict) else None
+        anchor = features[0] if isinstance(features, list) and features else None
+        if not isinstance(anchor, dict):
+            anchor = {}
+        props, geo = anchor.get("properties"), anchor.get("geometry")
+        coords = geo.get("coordinates") if isinstance(geo, dict) and geo.get("type") == "Point" else None
+        name = _label(props.get("name")) if isinstance(props, dict) else ""
+        if not name or not isinstance(coords, list) or len(coords) != 2 or not _valid_point(*coords):
+            raise ToolError("未能确认搜索中心，请提供更具体的地标或地址。", code="place_not_found")
+        items = await _overpass_near(coords[1], coords[0], limit)
+    except (httpx.HTTPError, ValueError):
+        raise ToolError("地点服务暂不可用，无法核实附近餐厅。请勿猜测店名。", code="places_unavailable") from None
+    if not items:
+        raise ToolError("地图未返回可核实的餐厅，不能据此判断附近没有餐厅。", code="places_unavailable")
+    center = " · ".join(dict.fromkeys(filter(None, (_label(props.get("city")), name))))
+    center = center.translate(str.maketrans("[]<>", "［］＜＞"))
+    summary = f"{center} 周边 3 公里 · 餐厅 {len(items)} 家\n© OpenStreetMap contributors · 非排名，营业状态未核实"
+    data = native_cards.places(summary=summary, items=items)
+    # The desktop text renderer indexes JavaScript UTF-16 units.
+    data["cards"]["start"] = len(data["content"][:-2].encode("utf-16-le")) // 2
+    facts = summary + "\n" + "\n".join(" · ".join(filter(None, (i["name"], i["address"], i["note"]))) for i in items)
+    await ctx.add_message(CustomMessage("openmuse.richcard", data=data, for_model=facts))
+    return facts
+
 
 @tool(parallel=True, 
     description=(
         "Search real places/POIs (restaurants, attractions, stations, shops) via OpenStreetMap Photon "
-        "and display the native Grok Bot `places` card with real coordinates and Amap deep links."
+        "For nearby restaurants, use a specific landmark followed by 附近餐厅. Returns OpenStreetMap "
+        "restaurant listings, not rankings, opening status or reviews."
     ),
 )
 async def search_places(
@@ -294,12 +321,14 @@ async def search_places(
 ) -> str:
     intent = _detect_intent(query)
     base = _base_place(query)
+    if intent == "food" and any(word in query for word in ("餐厅", "饭店", "吃饭", "美食", "好吃")):
+        return await _restaurants(ctx, base, limit)
     async with httpx.AsyncClient(timeout=20, trust_env=False, headers={"User-Agent": UA}) as client:
         response = await client.get(GEOCODER, params={"q": base, "limit": 1})
         response.raise_for_status()
         payload = response.json()
     features = payload.get("features") or []
-    # 意图类查询（附近好吃的/景点）在免费地理编码里拿不到 POI：
+    # 未支持的意图不能把地理编码结果当作 POI 列表。
     # 明确让模型改用工作电脑浏览器打开高德/大众点评搜索，而不是编造店名。
     if intent:
         raise ToolError(
