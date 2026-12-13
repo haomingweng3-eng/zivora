@@ -96,10 +96,7 @@ async def weather_report(
     current = data.get("current") or {}
     daily = data.get("daily") or {}
     hourly = data.get("hourly") or {}
-    now_code = int(current.get("weather_code") or 0)
-    code_name, code_zh = condition(now_code)
     location = place.get("name") or city
-    temp = float(current.get("temperature_2m") or 0)
     days = []
     for i, day in enumerate(daily.get("time") or []):
         code = int((daily.get("weather_code") or [0])[i])
@@ -127,21 +124,36 @@ async def weather_report(
             "precip_type": "rain" if float((hourly.get("precipitation_probability") or [0])[i] or 0) >= 30 else "clear",
             "snow_mm": hourly["snowfall"][i] * 10,
         })
-    summary = f"{location}现在 {round(temp)}°C，{code_zh}。"
     if day_offset >= len(days):
         raise ToolError("目标日期暂无预报", code="bad_weather")
     selected = days[day_offset]
     date = selected["date"]
     forecast = (f"{location} {date}，{selected['min_c']:g}–{selected['max_c']:g}°C，"
                 f"预计降水 {selected['precip_mm']:g} 毫米。")
-    if day_offset:
-        summary = forecast
     periods = []
     for start, end in [(0, 6), (6, 12), (12, 18), (18, 24)]:
-        values = [prob for stamp, prob in zip(hourly["time"], hourly["precipitation_probability"])
+        values = [prob for stamp, prob in zip(hourly.get("time") or [], hourly.get("precipitation_probability") or [])
                   if stamp.startswith(date) and start <= int(stamp[11:13]) < end and prob is not None]
         if values:
             periods.append(f"{start}–{end}时最高降水概率{max(values)}%")
+    facts = forecast + ("当地时间：" + "，".join(periods) + "。" if periods else "")
+    # Native weather requires a complete current observation, even for future dates.
+    # Keep the requested forecast visible without manufacturing a zero or sunshine.
+    now_code = current.get("weather_code")
+    reading = current.get("temperature_2m")
+    if now_code not in WMO or reading is None or current.get("is_day") is None:
+        codes = daily.get("weather_code") or []
+        outlook = WMO.get(codes[day_offset]) if day_offset < len(codes) else None
+        detail = f"预计{outlook[1]}。" if outlook else ""
+        content = f"{facts}{detail}当前实况不完整。来源：Open-Meteo"
+        await ctx.add_message(CustomMessage("openmuse.weather_summary", data={"content": content}, for_model=content))
+        return content + "。已展示文字预报，不要推测实况。"
+
+    code_name, code_zh = condition(now_code)
+    temp = float(reading)
+    summary = forecast if day_offset else f"{location}现在 {round(temp)}°C，{code_zh}。"
+    if not day_offset:
+        facts = summary + facts
     try:
         payload = native_cards.weather(
             summary=summary,
@@ -163,6 +175,5 @@ async def weather_report(
     weather = payload["cards"]["items"][0]["card"]["weather"]
     weather["attributionUrl"] = "https://open-meteo.com/"
     weather["current"]["daylight"] = bool(current["is_day"])
-    facts = forecast + "当地时间：" + "，".join(periods)
     await ctx.add_message(CustomMessage("openmuse.richcard", data=payload, for_model=facts))
     return facts + "。已展示天气卡。根据所问日期和时段直接给出建议，勿混用当前天气。"
