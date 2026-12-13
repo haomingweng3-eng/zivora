@@ -33,7 +33,7 @@
   let token = sessionStorage.getItem(tokenKey);
   let account;
   let getSession;
-  let watched;
+  let watched, selectedAgentId;
   let selectedHandoff;
   let firstChat;
   let initialSelection = false;
@@ -383,8 +383,9 @@
     return { entries: entries.map((entry, index) => ({ ...entry, seq: index + 1 })), nextBeforeSeq: null };
   }
 
-  async function openStream(id) {
+  async function openStream(id, current) {
     await session();
+    if (current && current !== watched) return null;
     const endpoint = url(chatPath(id) + '/stream');
     endpoint.searchParams.set('token', token);
     return new EventSource(endpoint);
@@ -680,7 +681,14 @@
   function setActivity(current, phase, activity) {
     if (new URLSearchParams(location.search).has('debug')) console.info('[orca] setActivity', current.phase, '->', phase, (activity && activity.text) || '');
     const wasRunning = ['thinking', 'working', 'streaming'].includes(current.phase);
-    if (wasRunning && phase === 'idle') setTimeout(() => resyncStream(current), 1200);
+    if (wasRunning && phase === 'idle' && current.source?.readyState === EventSource.OPEN) {
+      const count = current.eventCount;
+      setTimeout(() => {
+        if (watched !== current || current.phase !== 'idle' || current.eventCount !== count) return;
+        const last = [...current.messages.values()].reverse().find(m => m.role === 'assistant' || m.role === 'user');
+        if (!last || last.role === 'user' || !last.text) resyncStream(current);
+      }, 1200);
+    }
     if (phase === 'working') current.lastDetail = activity;
     else if (phase === 'thinking' && current.lastDetail) {
       phase = 'working';
@@ -689,7 +697,7 @@
     if (current.phase === phase && current.activity?._tool === activity?._tool &&
         current.activity?.textKind === activity?.textKind &&
         current.activity?.text === activity?.text) return;
-    if (wasRunning && ['completed','error','rejected'].includes(phase)) {
+    if ((wasRunning || current.phase === 'waiting') && ['completed','error','rejected','interrupted'].includes(phase)) {
       current.reaction = phase === 'completed' ? 'done' : 'blocked';
       clearTimeout(current.reactionTimer);
       current.reactionTimer = setTimeout(() => {
@@ -709,7 +717,6 @@
       cancelled: 'cancelled', stopped: 'cancelled' }[phase];
     if (running || waiting || watched?.agentId === current.agentId) sleepingAgents.delete(current.agentId);
     else if (outcome === 'success') sleepingAgents.add(current.agentId);
-    syncSidebarSleeping();
     const { _tool, ...view } = activity ?? {};
     const currentActivity = activity ? {
       ...view, kind: _tool ? 'tool' : 'thinking',
@@ -816,44 +823,26 @@
 
   const sleepingAgents = new Set();
 
-  // Original silhouettes share a face scale so small marks stay legible.
-  const seaLife = [
-    ['#72d9ee', 'M8 30C3 25 5 16 11 12C17 8 26 9 30 15C34 21 34 25 37 25Q36 18 45 17Q46 24 41 27Q46 30 44 35Q37 36 34 31C27 40 14 38 8 30Z', 18,22],
-    ['#ff957b', 'M8 27C6 16 13 7 24 7S42 16 40 27C48 36 40 42 35 36Q30 45 24 37Q17 45 13 36C6 42 0 34 8 27Z',24,22],
-    ['#b7a3ff', 'M4 26C4 15 12 6 24 6S44 15 44 26Q44 30 38 30V36C38 43 31 43 31 36V31H28V39C28 46 20 46 20 39V31H17V36C17 43 10 43 10 36V30Q4 30 4 26Z',24,20],
-    ['#61dbc1', 'M3 18Q2 13 9 15L16 16Q24 5 32 16L40 15Q47 14 45 20Q40 32 28 34Q27 40 36 40Q38 44 33 44Q24 44 22 34Q8 33 3 18Z',24,23],
-    ['#ffce66', 'M20 7Q24 0 28 7L32 15L41 16Q48 17 43 24L36 30L38 39Q39 46 32 43L24 38L16 43Q9 46 10 39L12 30L5 24Q0 17 7 16L16 15Z',24,24],
-    ['#96bcff','M5 24C5 13 15 9 23 11Q28 4 33 7L32 14Q37 17 37 21L43 17Q47 15 46 21L45 25L46 31Q47 36 42 33L36 29Q32 37 21 37C13 37 5 32 5 24Z',18,23],
-  ];
-  function oceanMark(mark, id, state) {
-    if (!mark || !id) return;
+  const seaLife = [ZivoraSpec.mini,...ZivoraSpec.family];
+  function seaSpecies(id) {
     const bot = agents.get(id)?.bot;
-    if (bot?.shape && bot.shape !== 'orb') { delete mark.dataset.seaState; return; }
     const key = [...id].reduce((h,c) => (Math.imul(h,31)+c.charCodeAt(0))>>>0, 0);
-    const [shade, path, x, y] = seaLife[bot?.id?.startsWith('bot_guide_') ? 0 : key % seaLife.length];
-    const color = bot?.color && !['#76A9FA','#0E9886','#14B8A6','#1CC3B0'].includes(bot.color.toUpperCase()) ? bot.color : shade;
-    const signature = path + color;
-    if (!mark.dataset.seaKey) {
-      mark.style.setProperty('--z-delay', -((key % 49) / 10) + 's');
-      mark.addEventListener('pointermove', e => {
-        const bounds = mark.getBoundingClientRect();
-        mark.style.setProperty('--gaze-x', ((e.clientX - bounds.left) / bounds.width - .5) * 13 + '%');
-        mark.style.setProperty('--gaze-y', ((e.clientY - bounds.top) / bounds.height - .5) * 10 + '%');
-      });
-      mark.addEventListener('pointerleave', () => {
-        mark.style.removeProperty('--gaze-x');
-        mark.style.removeProperty('--gaze-y');
-      });
+    const style = window.zivoraDesktop.styleFor(id);
+    const preferred = style.pet;
+    const asset = seaLife.find(a=>a.id===preferred) || seaLife[bot?.id?.startsWith('bot_guide_') ? 0 : key % seaLife.length];
+    return {pet:asset.id,asset,style};
+  }
+  function oceanMark(mark,id,state) {
+    if (!mark || !id || mark.closest('.sand-chat-header__avatar')) return;
+    const {asset,style}=seaSpecies(id);
+    let canvas=mark.querySelector('.z-actor');
+    if (!canvas) {
+      canvas=document.createElement('canvas');
+      canvas.className='z-actor';
+      mark.append(canvas);
     }
-    if (mark.dataset.seaKey !== signature) {
-      mark.dataset.seaKey = signature;
-      mark.style.setProperty('--sea-color',color);
-      const mask = body => 'url("data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'+body+'</svg>') + '")';
-      mark.style.setProperty('--sea-body', mask('<path d="'+path+'"/>'));
-      mark.style.setProperty('--sea-eyes', mask([x-4.7,x+4.7].map(cx=>'<ellipse cx="'+cx+'" cy="'+y+'" rx="2.2" ry="3.3"/>').join('')));
-      mark.style.setProperty('--sea-face', y/48*100+'%');
-    }
-    if (mark.dataset.seaState !== state) mark.dataset.seaState = state;
+    if (mark.dataset.swim!==state) mark.dataset.swim=state;
+    ZivoraMotion.bind(canvas,state==='active'?'idle':state,null,asset,ZivoraSpec.palette[asset.id],state==='idle'||state==='sleep',style);
   }
 
   // One quiet signal for the active conversation. Never echo tool text or form values.
@@ -865,7 +854,7 @@
         !['thinking', 'working', 'streaming', 'waiting'].includes(current.phase)) return '';
     if (current.requests.size) return 'waiting';
     if (current.workers.size) return 'background';
-    return current.phase === 'waiting' ? '' : 'working';
+    return current.phase === 'waiting' ? 'waiting' : 'working';
   }
 
   function syncTide(mode = tideMode(watched)) {
@@ -887,7 +876,7 @@
       dock.prepend(line);
     }
     const count = watched.requests.size || watched.workers.size;
-    let label = mode === 'background' ? '后台处理中' : '';
+    let label = mode === 'background' ? '后台处理中' : watched.phase === 'thinking' ? '思考中' : '处理中';
     if (mode === 'waiting') {
       const type = count === 1 ? watched.requests.values().next().value.type : null;
       label = tideLabels.get(type) ?? '等你处理';
@@ -1013,7 +1002,6 @@
   }
 
   function syncSidebarSleeping() {
-    window.zivoraDesktop?.sync(watched, insertDraft);
     syncRevisions();
     syncCollection();
     const mode = tideMode(watched);
@@ -1040,8 +1028,12 @@
         chat.append(greeting);
       }
     }
-    const identity = document.querySelector('.sand-chat-header__avatar .sand-agent-avatar');
-    oceanMark(identity, watched?.agentId, face);
+    // A virtualized sidebar row can disappear or be reused while the chat stays open.
+    const selected = watched?.agentId ?? selectedAgentId;
+    if (selected && agents.has(selected)) {
+      window.zivoraAgentId = selected;
+      window.zivoraDesktop?.sync(watched, insertDraft, { face, speciesId: seaSpecies(selected).pet });
+    }
     for (const button of document.querySelectorAll('[data-shell-region="sidebar"] button[aria-label], nav button[aria-label], aside button[aria-label]')) {
       const label = (button.getAttribute('aria-label') || '').trim();
       const entry = [...agents.entries()].find(([, v]) => {
@@ -1074,6 +1066,7 @@
     }
   }
 
+  document.addEventListener('zivora-pet',syncSidebarSleeping);
   let sleepRaf = 0;
   new MutationObserver(() => {
     if (sleepRaf) return;
@@ -1107,6 +1100,7 @@
   document.addEventListener('scroll', () => acknowledgeVisible(watched), true);
   document.addEventListener('visibilitychange', () => acknowledgeVisible(watched));
 
+  let tailRequest = 0;
   async function watch(agentId, chatId) {
     if (new URLSearchParams(location.search).has('debug')) console.info('[orca] watch', agentId, chatId, 'cached:', watched?.chatId);
     if (watched?.agentId === agentId && watched.chatId === chatId) return watched.initial;
@@ -1116,49 +1110,35 @@
     const chat = agents.get(agentId)?.chat;
     const current = { agentId, chatId, eventCount: 0, workers: new Map(), messages: new Map(), requests: new Map(), artifacts: [], acknowledged: new Set(),
       viewBoundary: chat?.proactive_unread ? (chat.unread_since || chat.updated_at) * 1000 - 1 : null };
+    selectedAgentId = agentId;
     watched = current;
-    syncTide();
+    syncSidebarSleeping();
     refreshRoutineSummary(current);
     current.initial = (async () => {
       const result = await json('/api/library?chat_id=' + encodeURIComponent(chatId));
       if (watched !== current) return { entries: [], nextBeforeSeq: null };
-      const source = await openStream(chatId);
-      if (watched !== current) { source.close(); return { entries: [], nextBeforeSeq: null }; }
+      const source = await openStream(chatId, current);
+      if (watched !== current) { source?.close(); return { entries: [], nextBeforeSeq: null }; }
       current.source = source;
       current.artifacts = result.artifacts;
       return new Promise((resolve, reject) => {
         const disconnected = () => {
+          if (watched !== current) return;
+          // EventSource resumes with Last-Event-ID. Only replace a permanently closed stream.
+          if (source.readyState === EventSource.CONNECTING) {
+            if (current.ready) syncSidebarSleeping();
+            return;
+          }
           if (!current.ready) {
             clearTimeout(initialTimer);
-            source.close();
-            if (watched === current) watched = null;
+            watched = null;
             reject(new Error('Orca conversation stream disconnected'));
-          } else if (watched === current) {
-            setActivity(current, 'idle');
-            showFailure(current, 'connection-' + chatId, '连接中断，正在重新连接。');
-            // 指数退避重连；成功后再清掉提示，避免一直卡在“正在重新连接”。
-            const retry = (attempt) => {
-              if (watched !== current) return;
-              if (attempt > 8) {
-                showFailure(current, 'connection-' + chatId, '连接中断，请刷新页面重试。');
-                return;
-              }
-              setTimeout(() => {
-                if (watched !== current) return;
-                watched = null;
-                watch(agentId, chatId).then(() => {
-                  const next = watched;
-                  if (next && next.notice?.id === 'connection-' + chatId) {
-                    next.notice = null;
-                    publishTranscript(next);
-                  }
-                }).catch(() => retry(attempt + 1));
-              }, Math.min(800 * 2 ** attempt, 8000));
-            };
-            retry(0);
+            return;
           }
+          showFailure(current, 'connection-' + chatId, '连接中断，正在重新连接。');
+          resyncStream(current);
         };
-        const initialTimer = setTimeout(disconnected, 15000);
+        const initialTimer = setTimeout(() => { source.close(); disconnected(); }, 15000);
         current.cancelInitial = () => {
           clearTimeout(initialTimer);
           resolve({ entries: [], nextBeforeSeq: null });
@@ -1170,6 +1150,7 @@
             current.notice = null;
             publishTranscript(current);
           }
+          syncSidebarSleeping();
           reconcileActivity(current);
         };
         source.onmessage = event => {
@@ -1215,8 +1196,7 @@
                 json('/api/library?chat_id=' + encodeURIComponent(current.chatId)).then(({artifacts}) => {
                   if (watched !== current) return;
                   current.artifacts = artifacts;
-                  window.zivoraDesktop?.sync(watched, insertDraft);
-    syncRevisions();
+                  syncRevisions();
                 }).catch(() => {});
               }
               if (data.message.role === 'assistant' && data.message.text) {
@@ -1406,13 +1386,23 @@
       return readTranscript(chat.id, artifacts);
     },
     async openAgentTail(args) {
+      const request = ++tailRequest;
       const agentId = args.id ?? args.agentId;
       const chat = agents.get(agentId)?.chat;
       if (chat) {
         const state = await computerStatus({ agentId });
+        if (request !== tailRequest) return { entries: [], nextBeforeSeq: null };
         publish('forever-box', state);
       }
-      if (!chat) return { entries: [], nextBeforeSeq: null };
+      if (!chat) {
+        watched?.cancelInitial?.();
+        clearTimeout(watched?.statusTimer);
+        watched?.source?.close();
+        selectedAgentId = agentId;
+        watched = null;
+        syncSidebarSleeping();
+        return { entries: [], nextBeforeSeq: null };
+      }
       return watch(agentId, chat.id);
     },
     async sendPrompt(args) {

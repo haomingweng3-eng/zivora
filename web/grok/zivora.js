@@ -67,7 +67,95 @@
     return card;
   }
 
-  function sync(watched, insertDraft) {
+  function scrollHost(node, boundary) {
+    for (; node && !node.matches(boundary); node = node.parentElement) {
+      if (/^(auto|scroll)$/.test(getComputedStyle(node).overflowY)) return node;
+    }
+  }
+
+  // Virtual rows are positioned by the renderer. Reserve space on the viewport only.
+  function syncInsets() {
+    const log = document.querySelector('main.sand-chat .sand-virtual-transcript__inner');
+    const list = document.querySelector('.sand-agents-sidebar .sand-agent-item');
+    if (log && !log.closest('.z-log')) scrollHost(log,'.sand-chat')?.classList.add('z-log');
+    if (list && !list.closest('.z-list')) scrollHost(list.parentElement,'.sand-agents-sidebar')?.classList.add('z-list');
+  }
+
+  let pet, drawerPet, target = null, lastPet = { face: 'idle', speciesId: 'mini' }, rafPending = false;
+  function aim(point) {
+    target = point;
+    for (const c of [pet, drawerPet]) {
+      if (c?.isConnected) ZivoraMotion.bind(c,c.dataset.pose,target,c.asset,ZivoraSpec.palette[c.asset.id],false,styleFor(window.zivoraAgentId));
+    }
+  }
+  document.addEventListener('pointermove', e => {
+    const active = [pet, drawerPet].find(c => c?.isConnected);
+    if (!active || e.pointerType === 'touch') return;
+    const r = active.getBoundingClientRect();
+    const dx = e.clientX-r.left-r.width/2, dy = e.clientY-r.top-r.height/2;
+    if (Math.hypot(dx,dy) < 240) aim({x:Math.tanh(dx/80),y:Math.tanh(dy/80)});
+    else if (target) aim(null);
+  },{passive:true});
+  document.addEventListener('pointerleave',()=>aim(null));
+
+  function mountPet(canvasRef, host, face, asset) {
+    if (!asset || !host) {
+      canvasRef?.remove();
+      return null;
+    }
+    if (!canvasRef || canvasRef.parentNode !== host) {
+      canvasRef?.remove();
+      canvasRef = el('canvas','','z-pet');
+      canvasRef.setAttribute('role','img');
+      host.append(canvasRef);
+    }
+    if (canvasRef.asset !== asset || canvasRef.dataset.pose !== face) {
+      canvasRef.asset = asset;
+      canvasRef.dataset.pose = face;
+      canvasRef.setAttribute('aria-label',asset.name+' · '+ZivoraSpec.labels[face]);
+    }
+    return canvasRef;
+  }
+
+  function syncPet(next) {
+    if (next?.face) lastPet = { face: next.face, speciesId: next.speciesId || 'mini' };
+    const { face, speciesId } = lastPet;
+    const species = [ZivoraSpec.mini,...ZivoraSpec.family].find(a=>a.id===speciesId);
+    const asset = species || ZivoraSpec.mini;
+    pet = mountPet(pet, document.querySelector('.sand-chat-header__avatar'), face, asset);
+    drawerPet = mountPet(drawerPet, document.querySelector('.sand-info-pane .sand-grok-bot-mark.sand-agent-avatar'), face, asset);
+    if(drawerPet) {
+      const host=drawerPet.parentElement;
+      if(!host.querySelector('.z-pencil')){
+        const button=el('button','✎','z-pencil');
+        button.title='装扮伙伴';button.setAttribute('aria-label',button.title);
+        button.onclick=e=>{e.stopPropagation();edit(window.zivoraAgentId,drawerPet.asset)};
+        host.append(button);
+      }
+    }
+    aim(target);
+  }
+
+  function schedulePetSync() {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      const headerHost = document.querySelector('.sand-chat-header__avatar');
+      const drawerHost = document.querySelector('.sand-info-pane .sand-grok-bot-mark.sand-agent-avatar');
+      if ((headerHost && !headerHost.querySelector('.z-pet')) || (drawerHost && !drawerHost.querySelector('.z-pet'))) {
+        syncPet();
+      }
+    });
+  }
+  new MutationObserver(schedulePetSync).observe(document.documentElement, { childList: true, subtree: true });
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => syncPet());
+  else syncPet();
+
+  function sync(watched, insertDraft, avatar) {
+    syncInsets();
+    if (avatar?.face) syncPet(avatar);
+    else schedulePetSync();
     const header = document.querySelector('.sand-agents-sidebar__header');
     if (header && !header.querySelector('.z-brand')) {
       const brand = el('div','Zivora','z-brand');
@@ -82,5 +170,64 @@
       block.append(comparison(m,insertDraft));
     }
   }
-  window.zivoraDesktop = {sync};
+  function styleFor(id) {
+    try { return JSON.parse(localStorage.getItem('zivora.style.'+id)) || {}; } catch { return {}; }
+  }
+  function edit(id,asset) {
+    const draft={pet:asset.id,...styleFor(id)};
+    const dialog=el('dialog','','z-character');
+    dialog.setAttribute('aria-label','伙伴外观');
+    const stage=el('canvas');
+    const rail=el('div','','z-species');
+    const family=[ZivoraSpec.mini,...ZivoraSpec.family];
+    let pose='idle';
+    function show() {
+      const a=family.find(x=>x.id===draft.pet);
+      ZivoraMotion.bind(stage,pose,null,a,ZivoraSpec.palette[a.id],false,draft);
+      for(const b of rail.children) b.setAttribute('aria-pressed',b.value===draft.pet);
+    }
+    dialog.append(stage,rail);
+    document.body.append(dialog);
+    for (const a of family) {
+      const b=el('button'), c=el('canvas');
+      b.value=a.id;b.title=a.name;b.setAttribute('aria-label',a.name);
+      b.append(c);rail.append(b);
+      b.onclick=()=>{draft.pet=a.id;delete draft.color;show();};
+      ZivoraMotion.bind(c,'idle',null,a,ZivoraSpec.palette[a.id],true);
+    }
+    function options(label,values,selected,change) {
+      const row=el('div',label);
+      const group=el('div');
+      row.append(group);dialog.append(row);
+      for(const [name,v] of values) {
+        const b=el('button',name);
+        b.setAttribute('aria-pressed',selected===v);
+        b.onclick=()=>{
+          for (const btn of group.children) btn.setAttribute('aria-pressed',btn===b);
+          change(v);show();
+        };
+        group.append(b);
+      }
+      return group;
+    }
+    const colors=options('配色',[['原色',undefined],['深海','#304962'],['珊瑚','#ed896d'],['晴空','#67b6db'],['琥珀','#ffb543']],draft.color,v=>draft.color=v);
+    for (const [i,b] of [...colors.children].entries()) if(i) {
+      b.title=b.textContent;b.setAttribute('aria-label',b.title);b.textContent='';
+      b.style.setProperty('--ink',['','#304962','#ed896d','#67b6db','#ffb543'][i]);
+    }
+    rail.addEventListener('click',e=>{if(e.target.closest("button")) colors.firstChild.click()});
+    options('神态',[['自然','plain'],['微笑','smile'],['眨眼','wink']],draft.expression||'plain',v=>draft.expression=v);
+    options('性格',[['沉静',.7],['自在',1],['活泼',1.25]],draft.speed||1,v=>draft.speed=draft.energy=v);
+    options('试动作',Object.entries(ZivoraSpec.labels).filter(([k])=>k!=='sleep').map(([k,v])=>[v,k]),pose,v=>pose=v);
+    const footer=el('footer'),cancel=el('button','取消'),save=el('button','保存');
+    footer.append(cancel,save);dialog.append(footer);
+    cancel.onclick=()=>dialog.close();
+    save.onclick=()=>{
+      localStorage.setItem('zivora.style.'+id,JSON.stringify(draft));
+      dialog.close();document.dispatchEvent(new Event('zivora-pet'));
+    };
+    dialog.onclose=()=>dialog.remove();
+    dialog.showModal();show();
+  }
+  window.zivoraDesktop = {sync,styleFor};
 })();
