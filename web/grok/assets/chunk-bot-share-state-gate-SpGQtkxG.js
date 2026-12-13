@@ -1,0 +1,3 @@
+!function(t){try{var e="undefined"!=typeof window?window:"undefined"!=typeof global?global:"undefined"!=typeof globalThis?globalThis:"undefined"!=typeof self?self:{},n="Error\n    at "+t+":1:1";e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[n]="58026057-067c-4b74-bc7d-7fe4a03e04ff",e._sentryDebugIdIdentifier="sentry-dbid-58026057-067c-4b74-bc7d-7fe4a03e04ff"}catch(e){}}(import.meta.url);
+import{o as e,r as t}from"./chunk-use-bot-sharing-BaWcAcJ0.js";function n(r){n.d=214;let{botId:i,children:a}=r;return a(t(e(i)))}export{n as BotShareStateGate};
+//# debugId=58026057-067c-4b74-bc7d-7fe4a03e04ff

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <script src="../../../../assets/dune-render-trace-hook-265eb7be.js"></script>
+
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src data: blob:; media-src blob:; script-src 'self'; connect-src 'self' ws:;"
+    />
+    <title>Sand</title>
+    <script type="module" crossorigin src="../../../../assets/desktop-mount-panel-BRMjAcOO.js"></script>
+    <link rel="modulepreload" crossorigin href="../../../../assets/chunk-rolldown-runtime-BCiCTKAo.js">
+    <link rel="modulepreload" crossorigin href="../../../../assets/index.eager-common-DkzlrObW.js">
+    <link rel="stylesheet" crossorigin href="../../../../assets/desktop-mount-panel-CknU1VZ_.css">
+    <link rel="modulepreload" crossorigin href="../../../../assets/chunk-prompt-editor-BMyR4TE5.js">
+  </head>
+  <body>
+    <main id="panel" hidden>
+      <button id="mount-trigger" type="button" aria-label="Mounted bot">
+        <img id="mark" alt="" draggable="false" />
+        <span id="mark-motion" aria-hidden="true"><span id="mark-motion-canvas"></span></span>
+      </button>
+      <div id="bot-menu" role="menu" aria-label="Switch bot" hidden>
+        <div id="bot-menu-pinned" role="none">
+          <button id="unmount-item" class="bot-menu-action" type="button" role="menuitem" tabindex="-1">
+            <svg class="bot-menu-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+              <path
+                d="M2.5 3.5h11v7h-11zM6 13.5h4M8 10.5v3"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.25"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="bot-menu-name">Unmount from desktop</span>
+          </button>
+        </div>
+      </div>
+      <template id="bot-menu-item">
+        <button
+          class="bot-menu-item"
+          type="button"
+          role="menuitemradio"
+          aria-checked="false"
+          tabindex="-1"
+        >
+          <img class="bot-menu-mark" alt="" draggable="false" />
+          <span class="bot-menu-name"></span>
+          <svg class="bot-menu-check" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+            <path
+              d="M3.5 8.5 6.5 11.5 12.5 4.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </template>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>实时画面</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#111;color:#e8e8e8;font:13px/1.5 system-ui}
+  body{display:flex;flex-direction:column}
+  header{flex:0 0 auto;display:flex;align-items:center;gap:10px;padding:8px 14px;
+    border-bottom:1px solid rgba(255,255,255,.12);font-size:12px;color:rgba(255,255,255,.66)}
+  .dot{width:8px;height:8px;border-radius:50%;background:#777}
+  .dot[data-state=connected]{background:#3ecf8e}
+  .dot[data-state=connecting]{background:#e8c14a}
+  .dot[data-state=error]{background:#ff5c5c}
+  .grow{flex:1 1 auto}
+  button{font:inherit;font-size:12px;color:#e8e8e8;background:rgba(255,255,255,.08);
+    border:1px solid rgba(255,255,255,.16);border-radius:7px;padding:3px 10px;cursor:pointer}
+  #screen{flex:1 1 auto;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  #screen canvas{max-width:100%;max-height:100%}
+  #hint{position:absolute;inset:auto 0 40px 0;text-align:center;color:rgba(255,255,255,.5);font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <span class="dot" id="dot" data-state="idle"></span>
+  <span id="state">未连接</span>
+  <span class="grow"></span>
+  <button id="mode" type="button">只读</button>
+  <button id="reconnect" type="button">重连</button>
+</header>
+<div id="screen"><div id="hint">正在连接工作电脑…</div></div>
+<script type="module">
+  import RFB from './screen/core/rfb.js';
+
+  const token = sessionStorage.getItem('orca.next.token') || localStorage.getItem('orca.cached.token') || '';
+
+  const q = new URLSearchParams(location.search);
+  const target = q.get('ws') || 'ws://127.0.0.1:6081';
+  const dot = document.getElementById('dot');
+  const label = document.getElementById('state');
+  const hint = document.getElementById('hint');
+  const modeBtn = document.getElementById('mode');
+  const screen = document.getElementById('screen');
+  let rfb = null;
+  let viewOnly = q.get('control') !== '1';
+
+  function setState(state, text) {
+    dot.dataset.state = state;
+    label.textContent = text;
+    // 对齐原版：状态用 html class 表达，便于外部 CSS/宿主判断
+    document.documentElement.classList.remove('noVNC_connected', 'noVNC_connecting', 'noVNC_reconnecting', 'noVNC_disconnecting');
+    if (state === 'connected') document.documentElement.classList.add('noVNC_connected');
+    if (state === 'connecting') document.documentElement.classList.add('noVNC_connecting');
+    if (state === 'reconnecting') document.documentElement.classList.add('noVNC_reconnecting');
+    if (state === 'disconnecting') document.documentElement.classList.add('noVNC_disconnecting');
+  }
+
+  function connect() {
+    hint.style.display = '';
+    hint.textContent = '正在连接工作电脑…';
+    setState('connecting', '连接中');
+    try {
+      rfb = new RFB(screen, target, { credentials: { password: '' } });
+    } catch (error) {
+      setState('error', '连接失败');
+      hint.textContent = '连接失败：' + error.message;
+      return;
+    }
+    rfb.scaleViewport = true;
+    rfb.resizeSession = false;
+    rfb.viewOnly = viewOnly;
+    rfb.background = '#111';
+    rfb.addEventListener('connect', () => {
+      hint.style.display = 'none';
+      setState('connected', '已连接');
+      modeBtn.textContent = viewOnly ? '只读' : '可操作';
+    });
+    rfb.addEventListener('disconnect', event => {
+      hint.style.display = '';
+      hint.textContent = event.detail.clean ? '已断开' : '连接中断，点重连';
+      setState('disconnecting', '已断开');
+    });
+    rfb.addEventListener('credentialsrequired', () => { try { rfb.sendCredentials({ password: '' }); } catch {} });
+  }
+
+  modeBtn.onclick = () => {
+    viewOnly = !viewOnly;
+    if (rfb) rfb.viewOnly = viewOnly;
+    modeBtn.textContent = viewOnly ? '只读' : '可操作';
+  };
+  document.getElementById('reconnect').onclick = () => {
+    try { rfb && rfb.disconnect(); } catch {}
+    // 连之前先问后端：这台设备是否允许交互（对齐 vnc-interactive）
+  (async () => {
+    try {
+      const r = await fetch('/api/screen/state', { headers: token ? { Authorization: 'Bearer ' + token } : {} });
+      if (r.ok) {
+        const d = await r.json();
+        if (typeof d.view_only === 'boolean') viewOnly = d.view_only;
+        if (d.reason) hint.textContent = d.reason;
+      }
+    } catch {}
+    modeBtn.textContent = viewOnly ? '只读' : '可操作';
+    connect();
+  })();
+  };
+
+  connect();
+</script>
+</body>
+</html>

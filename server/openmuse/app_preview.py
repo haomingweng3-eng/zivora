@@ -1,0 +1,63 @@
+"""Exercise generated offline pages in a disposable, disconnected browser."""
+import pathlib
+import re
+
+from playwright.async_api import async_playwright
+from work_agent_sdk import ToolError
+
+
+async def review_page(html: str) -> list[dict]:
+    errors, views = [], []
+    async with async_playwright() as pw:
+        options = {} if pathlib.Path(pw.chromium.executable_path).exists() else {"channel": "chrome"}
+        browser = await pw.chromium.launch(chromium_sandbox=True, **options)
+        try:
+            context = await browser.new_context(offline=True, service_workers="block", accept_downloads=False)
+            url = "https://preview.invalid/"
+            async def route(request):
+                if request.request.url != url or request.request.resource_type != "document":
+                    await request.abort()
+                    return
+                await request.fulfill(body=html, content_type="text/html; charset=utf-8", headers={
+                    "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"
+                })
+            await context.route("**/*", route)
+            for width, height in [(1200, 820), (390, 844)]:
+                page = await context.new_page()
+                page.set_default_timeout(4500)
+                page.on("pageerror", lambda exc: errors.append(str(exc)[:180]))
+                await page.set_viewport_size(dict(width=width, height=height))
+                await page.goto(url)
+                for step in range(2):
+                    await page.wait_for_timeout(160)
+                    state = await page.evaluate("""() => ({
+                      text:document.body.innerText.slice(0,3000),
+                      width:document.documentElement.scrollWidth,
+                      tinyLabels:Array.from(document.querySelectorAll('svg text')).filter(el=>{
+                        const box=el.getBoundingClientRect();
+                        return box.width>0 && box.height>0 && box.height<8;
+                      }).length
+                    })""")
+                    text = state["text"]
+                    if state["tinyLabels"] >= 3:
+                        errors.append(f"{width}px: SVG labels below 8px. Use a responsive viewBox and fewer ticks.")
+                    if state["width"] > width + 2:
+                        errors.append(f"{width}px viewport overflows to {state['width']}px")
+                    if re.search(r'\b(?:NaN|Infinity|undefined)\b', text):
+                        errors.append("Invalid rendered value: NaN, Infinity or undefined")
+                    for match in re.finditer(r'(?:占比|占|构成比|比例为)\s*([0-9]+(?:\.[0-9]+)?)\s*%', text):
+                        if float(match[1]) > 100:
+                            errors.append(f"Impossible part-of-whole percentage: {match[0]}")
+                    views.append(dict(width=width, after_action=bool(step), text=text[:320]))
+                    if step:
+                        break
+                    button = page.locator('button:visible:enabled:not([aria-pressed=true]):not([aria-selected=true])').first
+                    if not await button.count():
+                        break
+                    await button.click()
+                await page.close()
+        finally:
+            await browser.close()
+    if errors:
+        raise ToolError("Not published. Fix and retry: " + " | ".join(dict.fromkeys(errors))[:600], code="preview_failed")
+    return views

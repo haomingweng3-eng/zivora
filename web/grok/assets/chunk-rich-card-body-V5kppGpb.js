@@ -1,0 +1,3 @@
+!function(t){try{var e="undefined"!=typeof window?window:"undefined"!=typeof global?global:"undefined"!=typeof globalThis?globalThis:"undefined"!=typeof self?self:{},n="Error\n    at "+t+":1:1";e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[n]="fb251929-098a-4c4e-8240-922e539431a0",e._sentryDebugIdIdentifier="sentry-dbid-fb251929-098a-4c4e-8240-922e539431a0"}catch(e){}}(import.meta.url);
+function e(e,t){return e.kind===t}function t({entry:t,richCard:n},r){if(n?.kind!==`render-card`)return null;let{card:i,cardIndex:a}=n;return e(i,r)?{card:i,cardIndex:a,entryId:t.id,entryTimestampMs:t.timestampMs}:null}function n({richCard:e}){return e?.kind===`phone-verification`?e.href:null}export{t as n,n as t};
+//# debugId=fb251929-098a-4c4e-8240-922e539431a0

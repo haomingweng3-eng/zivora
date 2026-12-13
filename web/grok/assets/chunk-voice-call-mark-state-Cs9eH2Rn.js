@@ -1,0 +1,3 @@
+!function(t){try{var e="undefined"!=typeof window?window:"undefined"!=typeof global?global:"undefined"!=typeof globalThis?globalThis:"undefined"!=typeof self?self:{},n="Error\n    at "+t+":1:1";e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[n]="790041ee-d730-43a3-8425-1c292ae34a7f",e._sentryDebugIdIdentifier="sentry-dbid-790041ee-d730-43a3-8425-1c292ae34a7f"}catch(e){}}(import.meta.url);
+function e(e){switch(e){case`caller-speaking`:return`listening`;case`agent-thinking`:return`thinking`;case`agent-speaking`:return`streaming`;case`quiet`:return`idle`}}export{e as t};
+//# debugId=790041ee-d730-43a3-8425-1c292ae34a7f

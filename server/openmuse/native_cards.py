@@ -1,0 +1,342 @@
+"""Native Grok card payloads.
+
+Shapes copied from a real persisted card in Grok Bot's client cache
+(message.cards.items[].card), so the original renderer accepts them without
+any local styling. The whitelist and the `content.startsWith("- ", start)`
+rule come from the renderer itself.
+"""
+from __future__ import annotations
+
+import datetime
+import secrets
+import time
+from typing import Any
+from zoneinfo import ZoneInfo
+
+
+CARD_KINDS = frozenset({
+    "shopping", "weather", "flights", "flight_detail", "dining", "x", "hotels",
+    "hotel_detail", "car_rental_rates", "car_rental_rate_detail", "car_rental_locations",
+    "car_rental_location", "reservation", "reservation_brief", "event_ticket",
+    "event_listings", "portfolio", "finance", "finance_spending", "finance_balances",
+    "finance_tabs", "places",
+})
+
+
+def wrap(content: str, cards: list[dict[str, Any]]) -> dict[str, Any]:
+    body = content.rstrip() + "\n- "
+    start = body.rindex("- ")
+    return {"content": body, "cards": {"start": start, "items": [{"card": card} for card in cards]}}
+
+
+def raw(card: dict[str, Any], summary: str) -> dict[str, Any]:
+    if card.get("kind") not in CARD_KINDS:
+        raise ValueError(f"Unsupported card kind: {card.get('kind')}")
+    return wrap(summary, [card])
+
+
+def _airport(code: str, name: str, city: str, timezone: str = "Asia/Shanghai") -> dict[str, Any]:
+    return {"iata": code, "kind": "airport", "name": name, "cityName": city, "timeZone": timezone}
+
+
+LOGO_BASE = "/api/airline-logo"
+
+
+def _logo_url(code: str) -> str:
+    """本地生成的航司标识（外网 kiwi 图在我们环境里返回 303 空体）。"""
+    clean = "".join(ch for ch in (code or "").upper() if ch.isalnum())[:2]
+    return f"{LOGO_BASE}/{clean}.svg" if clean else ""
+
+
+def _journey(leg: dict[str, Any]) -> dict[str, Any]:
+    origin = _airport(leg["from_code"], leg["from_airport"], leg["from_city"])
+    destination = _airport(leg["to_code"], leg["to_airport"], leg["to_city"])
+    airline_code = (leg.get("airline_code") or "").strip().upper()
+    logo_url = leg.get("airline_logo") or _logo_url(airline_code)
+    segment = {
+        "marketing": {"iata": airline_code, "name": leg["airline"],
+                      **({"logoUrl": logo_url} if logo_url else {})},
+        "flightNumber": leg["flight_number"],
+        "origin": origin,
+        "destination": destination,
+        "departLocal": leg["depart"],
+        "arriveLocal": leg["arrive"],
+        "durationMin": leg["duration_min"],
+        "aircraft": leg.get("aircraft") or "",
+        "cabin": "economy",
+    }
+    return {
+        "origin": origin,
+        "destination": destination,
+        "departLocal": leg["depart"],
+        "arriveLocal": leg["arrive"],
+        "durationMin": leg["duration_min"],
+        "segments": [segment],
+        "layovers": [],
+        "stops": 0,
+    }
+
+
+def weather(*, summary: str, location: str, query: str = "", timezone: str = "Asia/Shanghai",
+            date_day: str, condition: str, temperature_c: float, apparent_c: float | None = None,
+            humidity: float | None = None, uv_index: int | None = None, wind_kph: float | None = None,
+            days: list[dict[str, Any]], hours: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    zone = ZoneInfo(timezone)
+    now_ms = int(time.time() * 1000)
+
+    def midnight(day: str) -> int:
+        d = datetime.date.fromisoformat(day)
+        return int(datetime.datetime(d.year, d.month, d.day, tzinfo=zone).timestamp() * 1000)
+
+    current = {"conditionCode": condition, "daylight": True, "temperatureC": round(temperature_c, 1)}
+    if apparent_c is not None:
+        current["apparentC"] = round(apparent_c, 1)
+    if humidity is not None:
+        current["humidity"] = humidity
+    if uv_index is not None:
+        current["uvIndex"] = uv_index
+    if wind_kph is not None:
+        current["windKph"] = wind_kph
+    built_days = []
+    for day in days[:7]:
+        item = {
+            "startMs": midnight(day["date"]),
+            "conditionCode": day["condition"],
+            "maxC": round(day["max_c"], 1),
+            "minC": round(day["min_c"], 1),
+            "precipChance": day.get("precip_chance", 0),
+            "precipType": day.get("precip_type", "clear"),
+            "precipMm": day.get("precip_mm", 0),
+            "snowMm": day.get("snow_mm", 0),
+        }
+        if day.get("sunrise_ms") is not None:
+            item["sunriseMs"] = day["sunrise_ms"]
+        if day.get("sunset_ms") is not None:
+            item["sunsetMs"] = day["sunset_ms"]
+        built_days.append(item)
+    payload = {
+        "locationLabel": location,
+        "locationQuery": query or location,
+        "timeZone": timezone,
+        "temperatureScale": "celsius",
+        "focus": "none",
+        "dateDay": date_day,
+        "asOfMs": now_ms,
+        "attributionUrl": "https://developer.apple.com/weatherkit/data-source-attribution/",
+        "current": current,
+        "days": built_days,
+        "hours": [
+            {
+                "startMs": hour["start_ms"],
+                "conditionCode": hour["condition"],
+                "daylight": hour.get("daylight", True),
+                "temperatureC": round(hour["temperature_c"], 1),
+                "precipChance": hour.get("precip_chance", 0),
+                "precipType": hour.get("precip_type", "clear"),
+                "snowMm": hour.get("snow_mm", 0),
+            }
+            for hour in (hours or [])
+        ],
+    }
+    return wrap(summary, [{"kind": "weather", "weather": payload}])
+
+
+def flights(*, summary: str, offers: list[dict[str, Any]], passengers: int = 1,
+            source: str = "google_flights",
+            source_url: str = "https://www.google.com/travel/flights") -> dict[str, Any]:
+    if not offers:
+        raise ValueError("A flight card needs at least one offer")
+    now_ms = int(time.time() * 1000)
+    journeys = []
+    searched_airports = []
+    for leg in offers[0]["legs"]:
+        journeys.append({
+            "origin": leg["from_city"],
+            "destination": leg["to_city"],
+            "date": leg["depart"][:10],
+        })
+        searched_airports.append({"origin": [leg["from_code"]], "destination": [leg["to_code"]]})
+    search = {
+        "journeys": journeys,
+        "searchedAirports": searched_airports,
+        "passengers": {"adults": max(1, passengers), "children": 0, "infantsOnLap": 0},
+        "cabin": "economy",
+        "searchedAtMs": now_ms,
+        "sources": {"bookable": "empty", "googleFlights": "none", "browser": "disabled"},
+    }
+    built = []
+    for offer in offers:
+        legs = [_journey({**leg, "airline_logo": leg.get("airline_logo") or offer.get("airline_logo", "")})
+                for leg in offer["legs"]]
+        offer_id = f"fo_{secrets.token_hex(8)}_1"
+        built.append({
+            "id": offer_id,
+            "journeys": legs,
+            "fare": {
+                "cabin": "economy",
+                "bags": [{"passengerType": "adult", "carryOn": "unknown", "checked": "unknown"}],
+                "flexibility": {"change": "unknown", "refund": "unknown"},
+            },
+            "price": {
+                "total": {"minor": int(offer["price"]) * 100, "currency": "CNY"},
+                "perPassenger": [{"type": "adult", "count": max(1, passengers)}],
+                "sellerMayAddFees": True,
+            },
+            "provenance": {
+                "source": source,
+                "observedAtMs": now_ms,
+                "sourceUrl": source_url,
+            },
+            "bookability": "handoff",
+            "labels": [offer["label"]] if offer.get("label") else [],
+        })
+    group_search = {**search, "journeys": list(search["journeys"])}
+    card = {
+        "kind": "flights",
+        "v": 1,
+        "search": search,
+        "offers": built,
+        "groups": [{
+            "ref": "a",
+            "kind": "exact",
+            "changes": {},
+            "search": group_search,
+            "offerIds": [offer["id"] for offer in built],
+        }],
+        "tabs": [{"label": "推荐", "rows": [{"id": offer["id"]} for offer in built]}],
+    }
+    return wrap(summary, [card])
+
+
+def hotels(*, summary: str, place: str, latitude: float, longitude: float,
+           check_in: str, check_out: str, entries: list[dict[str, Any]],
+           adults: int = 1, rooms: int = 1) -> dict[str, Any]:
+    if not entries:
+        raise ValueError("A hotel card needs at least one hotel")
+    now_ms = int(time.time() * 1000)
+    nights = max(1, (datetime.date.fromisoformat(check_out) - datetime.date.fromisoformat(check_in)).days)
+    built = []
+    for entry in entries:
+        per_night = int(entry["price_cny"])
+        total = int(entry.get("total_cny") or per_night * nights)
+        photos = [url for url in entry.get("photos", []) if url][:4]
+        built.append({
+            "id": f"ho_{secrets.token_hex(8)}_1",
+            "name": entry["name"],
+            "geo": {"latitude": entry["latitude"], "longitude": entry["longitude"]},
+            "address": {
+                "lineOne": entry.get("address") or "",
+                "city": entry.get("city") or "",
+                "region": entry.get("city") or "",
+                "postalCode": "",
+                "countryCode": "CN",
+            },
+            "starRating": entry.get("stars") or 0,
+            "reviewScore": entry.get("score") or 0,
+            "reviewCount": entry.get("reviews") or 0,
+            "chain": "",
+            "brand": "",
+            "photos": photos,
+            "amenities": [],
+            "checkInAfter": "15:00",
+            "checkOutBefore": "12:00",
+            "cheapest": {
+                "total": {"minor": total * 100, "currency": "CNY"},
+                "perNight": {"minor": per_night * 100, "currency": "CNY"},
+            },
+            "expiresAtMs": now_ms + 15 * 60 * 1000,
+            "source": {"provider": "trip", "label": "Trip.com"},
+        })
+    card = {
+        "kind": "hotels",
+        "v": 1,
+        "search": {
+            "place": {"label": place, "geo": {"latitude": latitude, "longitude": longitude}},
+            "radiusKm": 5,
+            "stay": {
+                "checkInDate": check_in,
+                "checkOutDate": check_out,
+                "rooms": max(1, rooms),
+                "adults": max(1, adults),
+                "childAges": [],
+            },
+            "found": len(built),
+            "searchedAtMs": now_ms,
+        },
+        "hotels": built,
+        "goodUntilMs": now_ms + 15 * 60 * 1000,
+    }
+    return wrap(summary, [card])
+
+
+def places(*, summary: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    built = []
+    for index, item in enumerate(items[:8], start=1):
+        built.append({
+            "id": str(item.get("id") or f"place-{index}"),
+            "name": str(item.get("name") or ""),
+            "address": str(item.get("address") or ""),
+            "mapsUrl": str(item.get("mapsUrl") or ""),
+            "primaryType": str(item.get("primaryType") or "point_of_interest"),
+            "category": item.get("category") or {"kind": "place", "type": str(item.get("primaryType") or "point_of_interest")},
+            "note": str(item.get("note") or ""),
+            "attributions": [{"name": str(item.get("attribution") or "OpenStreetMap / 高德地图")}],
+        })
+    card = {
+        "kind": "places",
+        "source": "agent",
+        "layout": "list",
+        "places": built,
+    }
+    return wrap(summary, [card])
+
+
+def shopping(*, summary: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """shopping 卡片（对齐原版 kind=shopping）。
+
+    items 每项：{"title", "price", "currency"?, "merchant"?, "url"?, "image"?}
+    """
+    cards = [{
+        "kind": "shopping",
+        "shopping": {
+            "items": [
+                {
+                    "title": str(item.get("title") or "")[:120],
+                    "price": item.get("price"),
+                    "currency": item.get("currency") or "CNY",
+                    "merchant": item.get("merchant") or "",
+                    "url": item.get("url") or "",
+                    "image": item.get("image") or "",
+                }
+                for item in (items or [])[:12]
+            ],
+        },
+    }]
+    return wrap(summary, cards)
+
+
+def car_rental_rates(*, summary: str, place: str, rates: list[dict[str, Any]],
+                     days: int = 1) -> dict[str, Any]:
+    """car_rental_rates 卡片（对齐原版 kind=car_rental_rates）。
+
+    rates 每项：{"vendor", "model", "price", "currency"?, "transmission"?, "seats"?}
+    """
+    cards = [{
+        "kind": "car_rental_rates",
+        "carRentalRates": {
+            "place": place,
+            "days": max(1, int(days)),
+            "rates": [
+                {
+                    "vendor": str(item.get("vendor") or "")[:60],
+                    "model": str(item.get("model") or "")[:60],
+                    "price": item.get("price"),
+                    "currency": item.get("currency") or "CNY",
+                    "transmission": item.get("transmission") or "",
+                    "seats": item.get("seats"),
+                }
+                for item in (rates or [])[:10]
+            ],
+        },
+    }]
+    return wrap(summary, cards)

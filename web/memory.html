@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>记忆 · Grok Bot</title>
+<style>
+  :root{
+    --bg:#0e0e0e; --pane:#161616; --card:#1f1f1f; --line:#2a2a2a;
+    --text:#f2f2f2; --dim:#a8a8a8; --faint:#6f6f6f;
+    --accent:#00b8a9;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:14px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;}
+  header{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:12px;
+    padding:14px 22px;background:rgba(14,14,14,.86);backdrop-filter:blur(12px);border-bottom:1px solid var(--line);}
+  header h1{font-size:16px;font-weight:600;margin:0;flex:0 0 auto}
+  header .back{color:var(--faint);text-decoration:none;font-size:12.5px}
+  header .back:hover{color:var(--dim)}
+  header .sub{color:var(--faint);font-size:12px}
+  header input{margin-left:auto;width:240px;background:var(--pane);border:1px solid var(--line);
+    border-radius:999px;padding:7px 14px;color:var(--text);font-size:13px;outline:none}
+  header input:focus{border-color:#3a3a3a}
+  main{max-width:880px;margin:0 auto;padding:22px 22px 80px}
+  section{margin-bottom:26px}
+  h2{font-size:12px;font-weight:600;letter-spacing:.04em;color:var(--dim);margin:0 0 10px 2px}
+  .item{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:13px 16px;margin-bottom:8px}
+  .item .top{display:flex;align-items:baseline;gap:8px;margin-bottom:3px}
+  .item .title{font-size:13.5px;font-weight:600}
+  .item .date{margin-left:auto;color:var(--faint);font-size:11.5px;white-space:nowrap}
+  .item .body{color:var(--dim);font-size:12.5px;white-space:pre-wrap}
+  .empty{color:var(--faint);font-size:12.5px;padding:6px 2px}
+  .bot{color:var(--accent);font-size:11.5px}
+  @media (max-width:640px){header input{width:150px}}
+</style>
+</head>
+<body>
+<header>
+  <a class="back" href="/grok/">←</a>
+  <h1>记忆</h1>
+  <span class="sub">按 Bot 分日期</span>
+  <a class="back" href="/skills.html">技能 →</a>
+  <input id="q" placeholder="搜索记忆…">
+</header>
+<main id="app"><div class="empty">正在读取…</div></main>
+<script>
+const tokenKey = 'orca.next.token';
+async function getToken(){
+  let token = sessionStorage.getItem(tokenKey);
+  if (token) return token;
+  try {
+    const r = await fetch('/api/auth/demo', {method:'POST'});
+    if (!r.ok) return null;
+    const d = await r.json();
+    sessionStorage.setItem(tokenKey, d.token);
+    return d.token;
+  } catch { return null; }
+}
+async function api(path, token){
+  const r = await fetch(path, {headers:{Authorization:'Bearer '+token}});
+  if (!r.ok) throw new Error(path+' '+r.status);
+  return r.json();
+}
+const fmt = iso => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d)) return '';
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return sameDay
+    ? '今天 ' + d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})
+    : d.toLocaleDateString('zh-CN',{month:'2-digit',day:'2-digit'}) + ' ' +
+      d.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'});
+};
+function item(e){
+  const el = document.createElement('div');
+  el.className = 'item';
+  const top = document.createElement('div');
+  top.className = 'top';
+  const t = document.createElement('div');
+  t.className = 'title';
+  t.textContent = e.entityType === '工作记录'
+    ? '工作记录'
+    : e.name;
+  const d = document.createElement('div');
+  d.className = 'date';
+  d.textContent = fmt(e.updatedAt);
+  top.append(t, d);
+  const b = document.createElement('div');
+  b.className = 'body';
+  b.textContent = (e.observations || []).join('\n');
+  el.append(top, b);
+  return el;
+}
+function section(title, items, extra){
+  const s = document.createElement('section');
+  const h = document.createElement('h2');
+  h.textContent = title + (items.length ? '  ·  ' + items.length : '');
+  s.append(h);
+  if (extra) s.append(extra);
+  if (!items.length){
+    const p = document.createElement('div');
+    p.className = 'empty';
+    p.textContent = '暂无记录';
+    s.append(p);
+  } else items.forEach(e => s.append(item(e)));
+  return s;
+}
+(async () => {
+  const app = document.getElementById('app');
+  const token = await getToken();
+  if (!token){ app.innerHTML = '<div class="empty">请先打开 /grok/ 完成登录</div>'; return; }
+  let bots = [], me;
+  try {
+    [me, {bots}] = await Promise.all([api('/api/me', token), api('/api/bots', token)]);
+  } catch (e) {
+    app.innerHTML = '<div class="empty">读取失败：' + e.message + '</div>';
+    return;
+  }
+  const groups = [];
+  // Personal scope (shown once, from the default bot's view)
+  const own = me && me.user ? me : null;
+  const defaultBot = bots[0];
+  const seen = new Set();
+  let mine = [];
+  let perBot = [];
+  for (const bot of bots){
+    const d = await api('/api/memory?bot_id=' + encodeURIComponent(bot.id), token);
+    const ents = (d.entities || []).filter(e => e.scope === 'bot');
+    const logs = ents.filter(e => e.entityType === '工作记录');
+    const facts = ents.filter(e => e.entityType !== '工作记录');
+    if (bot === defaultBot){
+      mine = (d.entities || []).filter(e => e.scope === 'me' && !seen.has(e.name));
+      mine.forEach(e => seen.add(e.name));
+    }
+    if (ents.length) groups.push({bot, logs, facts});
+  }
+  app.replaceChildren();
+  if (mine.length) app.append(section('我的记忆', mine));
+  for (const g of groups){
+    const bots = document.createElement('span');
+    bots.className = 'bot';
+    bots.textContent = g.bot.name;
+    const wrap = document.createElement('div');
+    wrap.append(bots);
+    if (g.logs.length) app.append(section('工作记录', g.logs, wrap));
+    if (g.facts.length) app.append(section('Bot 记忆', g.facts, g.logs.length ? null : wrap));
+  }
+  if (!app.children.length) app.innerHTML = '<div class="empty">还没有保存任何记忆</div>';
+
+  const q = document.getElementById('q');
+  q.addEventListener('input', () => {
+    const needle = q.value.trim().toLowerCase();
+    document.querySelectorAll('.item').forEach(el => {
+      el.style.display = !needle || el.textContent.toLowerCase().includes(needle) ? '' : 'none';
+    });
+  });
+})();
+</script>
+</body>
+</html>
