@@ -41,6 +41,7 @@ from work_agent_sdk.core.messages import MediaPart, TextPart, ToolResultMessage
 
 from openmuse import cards, flight_tools, hotel_tools, native_cards, policy, train_tools, vault
 from openmuse.browser_handoff import CoordinatedBrowserUse
+from openmuse.comparison import compare_options
 from openmuse.collection_search import explore_collection
 from openmuse.calendar_tools import create_calendar_event, list_calendar_events, export_calendar_file
 from openmuse.config import Settings
@@ -1651,6 +1652,7 @@ def build_agent(settings: Settings, model: Any) -> Agent:
             set_status,
             show_card,
             explore_collection,
+            compare_options,
             read_mac_file,
             delegate_to_bot,
             delegation_status,

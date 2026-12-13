@@ -343,6 +343,11 @@
           ...(data.result && { draftSendResult: data.result }) });
         continue;
       }
+      if (message.kind === 'openmuse.comparison' && message.data?.options?.length) {
+        entries.push({ kind: 'send-message', id: message.id, timestampMs,
+          message: { type: 'text', content: message.data.title } });
+        continue;
+      }
       if (message.kind === 'openmuse.collection') {
         entries.push({ kind: 'send-message', id: message.id, timestampMs,
           message: { type: 'text', content: '芝加哥艺术博物馆 · 开放馆藏' } });
@@ -817,8 +822,20 @@
     if (bot?.shape && bot.shape !== 'orb') { delete mark.dataset.seaState; return; }
     const key = [...id].reduce((h,c) => (Math.imul(h,31)+c.charCodeAt(0))>>>0, 0);
     const [shade, path, x, y] = seaLife[bot?.id?.startsWith('bot_guide_') ? 0 : key % seaLife.length];
-    const color = bot?.color && bot.color.toUpperCase() !== '#76A9FA' ? bot.color : shade;
+    const color = bot?.color && !['#76A9FA','#0E9886','#14B8A6','#1CC3B0'].includes(bot.color.toUpperCase()) ? bot.color : shade;
     const signature = path + color;
+    if (!mark.dataset.seaKey) {
+      mark.style.setProperty('--z-delay', -((key % 49) / 10) + 's');
+      mark.addEventListener('pointermove', e => {
+        const bounds = mark.getBoundingClientRect();
+        mark.style.setProperty('--gaze-x', ((e.clientX - bounds.left) / bounds.width - .5) * 13 + '%');
+        mark.style.setProperty('--gaze-y', ((e.clientY - bounds.top) / bounds.height - .5) * 10 + '%');
+      });
+      mark.addEventListener('pointerleave', () => {
+        mark.style.removeProperty('--gaze-x');
+        mark.style.removeProperty('--gaze-y');
+      });
+    }
     if (mark.dataset.seaKey !== signature) {
       mark.dataset.seaKey = signature;
       mark.style.setProperty('--sea-color',color);
@@ -987,6 +1004,7 @@
   }
 
   function syncSidebarSleeping() {
+    window.zivoraDesktop?.sync(watched, insertDraft);
     syncRevisions();
     syncCollection();
     const mode = tideMode(watched);
@@ -1187,7 +1205,8 @@
                 json('/api/library?chat_id=' + encodeURIComponent(current.chatId)).then(({artifacts}) => {
                   if (watched !== current) return;
                   current.artifacts = artifacts;
-                  syncRevisions();
+                  window.zivoraDesktop?.sync(watched, insertDraft);
+    syncRevisions();
                 }).catch(() => {});
               }
               if (data.message.role === 'assistant' && data.message.text) {
