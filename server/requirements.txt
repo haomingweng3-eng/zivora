@@ -10,3 +10,5 @@ mcp==2.3.0
 beautifulsoup4>=4.12,<5
 
 hypercorn>=0.16
+httpx>=0.27
+httpx2

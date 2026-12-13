@@ -10,22 +10,26 @@
 - `device/` — 工作电脑设备端示例配置
 - `scripts/` — 启动脚本（`start_demo_18875.sh`、`Zivora.command`、`start_screen.sh`）
 
-## 快速运行
+## 本机运行
 
-需要 Python 3.11+ 环境（默认复用 `~/.orca/api.env` 配置和工作区 `.venv` 或当前环境 `python3`）：
+使用 Python 3.11+。在仓库根目录执行以下命令。模型密钥由本机环境或 server/.env 提供，可参考 server/.env.example。启动网页不要求 Lima，推理需有效的模型配置。
 
 ```bash
-bash scripts/start_demo_18875.sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -e . -r server/requirements.txt
+bash scripts/start_local.sh
 ```
 
-或直接运行桌面启动脚本：
+浏览器访问 http://127.0.0.1:18876/ 。此入口仅监听本机，使用独立数据目录 ~/.zivora/local，关闭命令行工具。若使用工作浏览器，可用 .venv/bin/python -m playwright install chromium 安装浏览器。邮件默认连接本机 Mailpit 测试邮箱。
+
+已有 orca-workspace 虚拟机、设备代理及 ~/.orca/api.env 的 Mac 可使用 scripts/Zivora.command 启动设备版。
+
+## 来源与范围
+
+本地整理版，非云端原始分支。work_agent_sdk 与 OpenMuse 源自 nativefunc/WorkAgentSDK，已修改，授权文本见 work_agent_sdk/LICENSE。web/grok 包含第三方客户端编译资源，仅供本地研究审阅，未获得公开再分发授权。
+
+## 回归检查
 
 ```bash
-bash scripts/Zivora.command
-```
-
-运行单元测试：
-
-```bash
-PYTHONPATH="$PWD:$PWD/server" python3 -m pytest server/tests
+PYTHONPATH="$PWD:$PWD/server" .venv/bin/python -m unittest server.tests.test_revision_weather server.tests.test_email_draft server.tests.test_relay_work_log server.tests.test_device_availability
 ```
