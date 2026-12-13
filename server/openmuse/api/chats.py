@@ -16,7 +16,8 @@ from work_agent_sdk.workspace.image_tool import shrink_image
 
 from openmuse import ui
 from openmuse.api.common import (
-    create_chat, current_requests, expired_approval, open_session, own_chat, sse, with_heartbeat,
+    TARGET_BODY_ONLY, TargetRequest, create_chat, current_requests, expired_approval,
+    open_session, own_chat, sse, with_heartbeat,
 )
 from openmuse.auth import CurrentUser
 from openmuse.db import Chat, User
@@ -64,7 +65,7 @@ async def list_chats(user: User = CurrentUser):
     return {"chats": [chat_out(chat, _activity(chat.id)) for chat in app_state().db.chats(user.id)]}
 
 
-class ChatIn(BaseModel):
+class ChatIn(TargetRequest):
     title: str = Field(default="New chat", max_length=80)
     bot_id: str | None = None
     kickstart: bool = False
@@ -114,8 +115,10 @@ async def _kickstart_greeting(user: User, chat: Chat, bot: dict[str, Any]) -> No
         logger.warning("Kickstart greeting skipped for %s", chat.id, exc_info=True)
 
 
-@router.post("/chats")
+@router.post("/chats", dependencies=TARGET_BODY_ONLY)
 async def new_chat(body: ChatIn | None = None, user: User = CurrentUser):
+    if body is not None:
+        await body.check_target(user)
     bot_id = body.bot_id if body else None
     bot = app_state().db.bot(user.id, bot_id) if bot_id is not None else None
     if bot_id is not None and bot is None:
@@ -126,6 +129,8 @@ async def new_chat(body: ChatIn | None = None, user: User = CurrentUser):
         member_ids = list(dict.fromkeys([bot_id, *member_ids]))
         if len(member_ids) > 8 or any(not app_state().db.bot(user.id, key) for key in member_ids):
             raise HTTPException(422, "群成员不存在或人数超过上限")
+    if body and body.execution_target is not None and len(member_ids) > 1:
+        raise HTTPException(409, "群聊成员使用独立工作区，暂不能指定工作电脑。")
     title_default = "群聊" if len(member_ids) > 1 else "New chat"
     chat = await create_chat(user, (body.title if body else title_default).strip() or title_default, bot_id=bot_id, member_ids=member_ids if len(member_ids) > 1 else [])
     if body and body.kickstart and bot is not None:
@@ -179,7 +184,7 @@ async def delete_chat(chat_id: str, user: User = CurrentUser):
     return {"ok": True}
 
 
-class MessageIn(BaseModel):
+class MessageIn(TargetRequest):
     edit_artifact: str | None = None
     text: str = Field(default="", max_length=20000)
     attachments: list[str] = Field(default_factory=list, max_length=6)
@@ -385,9 +390,10 @@ def _room_mentions(text: str, names: list[str]) -> set[str]:
     return set(re.findall(r"[@＠](" + "|".join(map(re.escape, names)) + ")", visible))
 
 
-@router.post("/chats/{chat_id}/messages")
+@router.post("/chats/{chat_id}/messages", dependencies=TARGET_BODY_ONLY)
 async def post_message(chat_id: str, body: MessageIn, user: User = CurrentUser):
     chat = own_chat(user, chat_id)
+    verified = await body.check_target(user, chat)
     text = body.text.strip()
     if not text and not body.attachments:
         raise HTTPException(400, "Message is empty")
@@ -442,7 +448,7 @@ async def post_message(chat_id: str, body: MessageIn, user: User = CurrentUser):
         public = [{key: item[key] for key in ("id", "name", "size", "mime")} for item in files]
         content.append(TextPart(text=ui.FILES_PREFIX + json.dumps(public, ensure_ascii=False)))
 
-    session = await open_session(chat)
+    session = verified or await open_session(chat)
     message = UserMessage(content=content)
     members = [state.db.bot(user.id, member) for member in dict.fromkeys(chat.member_ids)]
     names = sorted({m["name"] for m in members if m}, key=len, reverse=True)
@@ -554,7 +560,7 @@ async def chat_status(chat_id: str, user: User = CurrentUser):
     return await _work_state(session, await session.info(), pending)
 
 
-class AnswerIn(BaseModel):
+class AnswerIn(TargetRequest):
     value: Any = None
 
 
@@ -574,9 +580,10 @@ async def rewind_chat(chat_id: str, body: RewindIn, user: User = CurrentUser):
     return {"ok": True, "removed": len(removed)}
 
 
-@router.post("/chats/{chat_id}/requests/{request_id}")
+@router.post("/chats/{chat_id}/requests/{request_id}", dependencies=TARGET_BODY_ONLY)
 async def answer_request(chat_id: str, request_id: str, body: AnswerIn, user: User = CurrentUser):
-    session = await open_session(own_chat(user, chat_id))
+    chat = own_chat(user, chat_id)
+    session = await body.check_target(user, chat) or await open_session(chat)
     if request_id not in {item.id for item in await current_requests(session) if item.answered_by == "user"}:
         raise HTTPException(409, "This request is no longer pending")
     try:

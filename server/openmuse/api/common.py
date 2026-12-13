@@ -4,13 +4,16 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException, Request
+from pydantic import BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from work_agent_sdk import SRT, Session, Workspace
 
 from openmuse import policy
 from openmuse.db import Chat, User
+from openmuse.nodes import device_snapshot
 from openmuse.resources import execution_target, local_srt_binary, same_target, session_resources
 from openmuse.state import app_state
 
@@ -30,6 +33,78 @@ async def open_session(chat: Chat) -> Session:
         return await runner.session(chat.id)
     except KeyError:
         raise HTTPException(404, "Chat not found") from None
+
+
+# JSON body only. A location label (e.g. "cloud") is not a node identity.
+_TARGET_ALIASES = {"target", "target_id", "targetId", "executionTarget", "execution_target_id", "executionTargetId"}
+_TargetName = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
+
+
+async def _target_body_only(request: Request) -> None:
+    if request.query_params.keys() & (_TARGET_ALIASES | {"execution_target"}):
+        raise HTTPException(422, "请只在 JSON 请求体中使用 execution_target 指定工作电脑。")
+
+
+TARGET_BODY_ONLY = [Depends(_target_body_only)]
+
+
+class TargetRequest(BaseModel):
+    """An optional assertion about the current pin. Never routes or grants access."""
+
+    execution_target: _TargetName | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None,
+        description="Optional exact name from GET /api/device. Omit for the normal path; never send null.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_ambiguous_target(cls, values):
+        if isinstance(values, dict):
+            # Keep old non-target extensions compatible, but do not silently
+            # discard an explicit request for a different machine.
+            if values.keys() & _TARGET_ALIASES:
+                raise ValueError("指定工作电脑只能使用 execution_target。")
+            if "execution_target" in values and values["execution_target"] is None:
+                raise ValueError("工作电脑标识不能为 null；未指定时请省略 execution_target。")
+        return values
+
+    async def check_target(self, user: User, chat: Chat | None = None) -> Session | None:
+        if self.execution_target is None:
+            return None
+        state = app_state()
+        pin = execution_target(user, state.settings)
+        if self.execution_target != pin["node"]:
+            raise HTTPException(409, "所选工作电脑与当前授权不符，本次请求未执行。")
+        snapshot = await device_snapshot(user)
+        if snapshot["connection"] != "online":
+            raise HTTPException(409, "所选工作电脑未配对、离线或已暂停，本次请求未执行。")
+        # Check the intersection of live availability, current permissions and
+        # the existing session's resources, without binding or opening anything.
+        resources = [
+            name for capability, name in (("screen", "computer"), ("browser", "browser"), ("workspace", "workspace"))
+            if snapshot["capabilities"][capability] and user.settings.get(name, True)
+        ]
+        if not resources:
+            raise HTTPException(409, "所选工作电脑当前没有可用的授权能力，本次请求未执行。")
+        session = None
+        if chat is not None:
+            if chat.member_ids:
+                raise HTTPException(409, "群聊成员使用独立工作区，暂不能指定工作电脑。")
+            session = await open_session(chat)
+            if not same_target((await session.info()).metadata, user, state.settings):
+                raise HTTPException(409, "对话绑定的工作电脑已变更，请新建对话。")
+            for name in resources:
+                if await session.resource_allowed(name):
+                    break
+            else:
+                raise HTTPException(409, "对话原有的工作电脑资源已不可用，本次请求未执行。")
+
+        # Pairing can rotate under the same alias while the snapshot is pending.
+        current = state.db.user(user.id)
+        if (current is None or current.settings != user.settings
+                or execution_target(current, state.settings) != pin):
+            raise HTTPException(409, "工作电脑授权已变更，请重新确认后再试。")
+        return session
 
 
 def expired_approval(item) -> bool:

@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from work_agent_sdk import ToolError
 
-from openmuse.api.common import open_session, own_chat
+from openmuse.api.common import TARGET_BODY_ONLY, TargetRequest, open_session, own_chat
 from openmuse.auth import CurrentUser
 from openmuse.db import User
 from openmuse.nodes import device_snapshot
@@ -566,12 +566,13 @@ async def toggle_connector(key: Connector, body: ConnectorSetting, user: User = 
     return await connectors(app_state().db.update_settings(user.id, {key: body.enabled}))
 
 
-@router.post("/connectors/mail/{chat_id}/open")
-async def open_webmail(chat_id: str, user: User = CurrentUser):
+@router.post("/connectors/mail/{chat_id}/open", dependencies=TARGET_BODY_ONLY)
+async def open_webmail(chat_id: str, user: User = CurrentUser, body: TargetRequest | None = None):
     chat = own_chat(user, chat_id)
+    verified = await body.check_target(user, chat) if body else None
     if not user.settings.get("mail", True) or not (await device_snapshot(user))["capabilities"]["browser"]:
         raise HTTPException(409, "请先开启网页邮箱和工作电脑浏览器。")
-    session = await open_session(chat)
+    session = verified or await open_session(chat)
     try:
         browser = await session.browser()
     except ToolError as error:

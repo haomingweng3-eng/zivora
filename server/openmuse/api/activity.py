@@ -12,7 +12,9 @@ from pydantic import BaseModel, Field
 from work_agent_sdk import ScheduleService
 
 from openmuse import ui
-from openmuse.api.common import create_chat, current_requests, open_session, own_chat, sse, with_heartbeat
+from openmuse.api.common import (
+    TARGET_BODY_ONLY, TargetRequest, create_chat, current_requests, open_session, own_chat, sse, with_heartbeat,
+)
 from openmuse.auth import CurrentUser
 from openmuse.db import User
 from openmuse.state import app_state
@@ -140,7 +142,7 @@ async def _own_schedule(user: User, schedule_id: str):
     return schedules, record
 
 
-class ScheduleIn(BaseModel):
+class ScheduleIn(TargetRequest):
     chat_id: str
     prompt: str = Field(min_length=1, max_length=4000)
     at: float | None = None
@@ -152,9 +154,10 @@ class ScheduleIn(BaseModel):
     event_type: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$")
 
 
-@router.post("/schedules")
+@router.post("/schedules", dependencies=TARGET_BODY_ONLY)
 async def create_schedule(body: ScheduleIn, user: User = CurrentUser):
     chat = own_chat(user, body.chat_id)
+    await body.check_target(user, chat)
     state = app_state()
     schedules = state.runner.service(ScheduleService)
     event_key = secrets.token_urlsafe(32) if body.event_type else None
@@ -252,7 +255,7 @@ async def delete_schedule(schedule_id: str, user: User = CurrentUser):
     return {"ok": True}
 
 
-class RoutineIn(BaseModel):
+class RoutineIn(TargetRequest):
     prompt: str = Field(min_length=1, max_length=2000)
     repeat: Literal["once", "daily", "weekdays", "weekly", "hourly"] = "daily"
     time: str = Field(default="09:00", pattern=r"^\d{1,2}:\d{2}$")
@@ -260,8 +263,9 @@ class RoutineIn(BaseModel):
     weekday: int = Field(default=1, ge=1, le=7)
 
 
-@router.post("/routines")
+@router.post("/routines", dependencies=TARGET_BODY_ONLY)
 async def create_routine(body: RoutineIn, user: User = CurrentUser):
+    await body.check_target(user)
     state = app_state()
     schedules = state.runner.service(ScheduleService)
     title = " ".join(body.prompt.split())[:40]

@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from work_agent_sdk import BrowserService, ToolError
 
-from openmuse.api.common import open_session, own_chat, utility_chat
+from openmuse.api.common import TARGET_BODY_ONLY, TargetRequest, open_session, own_chat, utility_chat
 from openmuse.auth import CurrentUser, websocket_user
 from openmuse.db import User
 from openmuse.nodes import device_snapshot, online
@@ -64,12 +64,13 @@ async def browser_status(chat_id: str, user: User = CurrentUser):
     return {"available": available, "browser": "attached" if attached else "idle" if available else "unavailable"}
 
 
-@router.post("/api/control/wake/{chat_id}")
-async def wake_browser(chat_id: str, user: User = CurrentUser):
+@router.post("/api/control/wake/{chat_id}", dependencies=TARGET_BODY_ONLY)
+async def wake_browser(chat_id: str, user: User = CurrentUser, body: TargetRequest | None = None):
     chat = own_chat(user, chat_id)
+    verified = await body.check_target(user, chat) if body else None
     if not (await device_snapshot(user))["capabilities"]["browser"]:
         raise HTTPException(409, "工作电脑浏览器当前不可用。")
-    session = await open_session(chat)
+    session = verified or await open_session(chat)
     try:
         resource = await session.browser()
     except ToolError as error:
