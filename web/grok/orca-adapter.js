@@ -373,6 +373,11 @@
           ...(data.result && { draftSendResult: data.result }) });
         continue;
       }
+      if (message.kind === 'openmuse.weather_summary' && message.data?.content) {
+        entries.push({ kind: 'send-message', id: message.id, timestampMs,
+          message: { type: 'text', content: message.data.content } });
+        continue;
+      }
       if (message.kind === 'openmuse.richcard' && message.data?.content && message.data?.cards) {
         entries.push({ kind: 'send-message', id: message.id, timestampMs,
           message: { type: 'text', content: message.data.content, cards: message.data.cards } });
