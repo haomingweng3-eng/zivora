@@ -1506,6 +1506,9 @@ async def learn_skill(
     user = await user_of(ctx)
     if user is None:
         raise ToolError("需要登录后才能保存技能。", code="no_user")
+    from openmuse.skill_intent import require_skill_request
+
+    await require_skill_request(ctx, name)
     steps = [step.strip() for step in steps if step.strip()]
     if len(steps) < 2:
         raise ToolError("技能至少需要两个步骤。", code="bad_skill")
