@@ -689,6 +689,15 @@
     if (current.phase === phase && current.activity?._tool === activity?._tool &&
         current.activity?.textKind === activity?.textKind &&
         current.activity?.text === activity?.text) return;
+    if (wasRunning && ['completed','error','rejected'].includes(phase)) {
+      current.reaction = phase === 'completed' ? 'done' : 'blocked';
+      clearTimeout(current.reactionTimer);
+      current.reactionTimer = setTimeout(() => {
+        current.reaction = null;
+        if (watched === current) syncSidebarSleeping();
+      }, phase === 'completed' ? 1800 : 5000);
+    }
+    if (['thinking','working','waiting'].includes(phase)) current.reaction = null;
     current.phase = phase;
     current.activity = activity;
     const running = ['thinking', 'working', 'streaming'].includes(phase);
@@ -1008,7 +1017,8 @@
     syncRevisions();
     syncCollection();
     const mode = tideMode(watched);
-    const face = mode === 'waiting' ? 'waiting' : mode ? 'working' : 'idle';
+    const face = mode === 'waiting' ? 'waiting' :
+      mode ? (watched.phase === 'thinking' ? 'thinking' : 'working') : watched?.reaction || 'idle';
     syncTide(mode);
     for (const request of watched?.requests.values() ?? []) {
       if (request.type !== 'Takeover' || request.data?.target !== 'browser') continue;

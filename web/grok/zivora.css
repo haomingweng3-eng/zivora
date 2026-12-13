@@ -17,14 +17,14 @@
   .sand-agent-item {border-radius:15px!important;transition:background .15s!important}
   .sand-agent-item:hover {background-color:var(--z-line)!important}
   .sand-agent-item[aria-current=page],.sand-agent-item:has([data-sea-state=active]) {background:var(--z-surface)!important}
-  .sand-agent-item__name {font-weight:550!important;font-size:14px!important;letter-spacing:.1px}
+  .sand-agent-item__name {font-weight:500!important;font-size:14px!important;letter-spacing:.1px}
   .sand-agent-item__preview {color:var(--z-muted)!important;font-size:13px!important}
   .sand-agent-item__body {line-height:1.6!important}
   .sand-agent-item__avatar-disc {scale:1.13}
-  .sand-message[data-role=user] {background:light-dark(#e8ebeb,#303234)!important;color:var(--z-ink)!important;border-radius:22px 22px 7px 22px!important;padding:11px 17px!important}
-  .sand-message:not([data-role=user]):has(.sand-message-prose) {background:transparent!important;box-shadow:none!important;border:0!important;padding:6px 0!important;max-width:100%!important}
-  .sand-message-content,.sand-message-prose,.sand-message-prose :is(p,li) {font-size:16px!important;line-height:1.72!important;letter-spacing:.04px}
-  .sand-message-prose strong {font-weight:620!important}
+  .sand-message[data-role=user] {background:light-dark(#e8ebeb,#303234)!important;color:var(--z-ink)!important;border-radius:22px 22px 7px 22px!important;padding:9px 14px!important}
+  .sand-message:not([data-role=user]):has(.sand-message-prose) {background:light-dark(#f2f2f2,#202020)!important;box-shadow:inset 0 0 0 1px var(--z-line)!important;border:0!important;border-radius:18px!important;padding:9px 14px!important;max-width:82%!important}
+  .sand-message-content,.sand-message-prose,.sand-message-prose :is(p,li) {font-family:XVF,"PingFang SC",system-ui!important;font-size:15px!important;line-height:1.55!important;letter-spacing:0}
+  .sand-message-prose strong {font-weight:560!important}
   .sand-message-prose a {color:var(--z-tint)!important;text-underline-offset:4px}
   .sand-message-prose :is(th,td) {padding:10px 12px!important;border-color:var(--z-line)!important}
   .sand-message-prose code {border-radius:6px!important}
@@ -86,3 +86,23 @@
 .z-panel section {border:0;border-bottom:1px solid var(--z-line);background:transparent;padding:18px 0;margin:0;border-radius:0}
 .z-library .title {font-size:15px}
 .z-library .icon {width:38px;height:38px;color:#99ded2;background:#243533;border-radius:11px}
+/* Pose independently of species. Each silhouette supplies only the body and eye masks. */
+[data-sea-state] {transform-origin:50% 75%;transition:rotate .38s var(--z-ease),scale .36s var(--z-ease),translate .36s var(--z-ease)}
+[data-sea-state=thinking] {rotate:-16deg;scale:.94 1.07}
+[data-sea-state=thinking]::after {translate:4% -9%}
+[data-sea-state=blocked] {scale:1.12 .75;rotate:9deg}
+[data-sea-state=blocked]::after {transform:scaleY(.3);translate:0 6%}
+[data-sea-state=waiting] {rotate:12deg;scale:1.04 .96}
+[data-sea-state=waiting]::after {transform:scaleY(1.3)}
+[data-sea-state=done]::after {transform:scaleY(.38)}
+@media(prefers-reduced-motion:no-preference){
+ [data-sea-state=thinking]::after {animation:z-ponder 3.8s ease-in-out infinite}
+ [data-sea-state=working] {animation:z-dive 2.3s ease-in-out infinite}
+ [data-sea-state=done] {animation:z-hop .9s both}
+ [data-sea-state=blocked] {animation:z-recoil .52s both}
+ @keyframes z-ponder {0%,30%,100%{translate:5% -8%}38%,76%{translate:-5% -6%}79%{transform:scaleY(.1)}84%{transform:scaleY(1)}}
+ @keyframes z-dive {0%,100%{transform:rotate(5deg) scale(.98,1.02)}16%{transform:translateY(5%) rotate(14deg) scale(1.09,.84)}32%{transform:translateY(-6%) rotate(-5deg) scale(.94,1.08)}48%{transform:rotate(8deg)}}
+ @keyframes z-hop {0%,100%{transform:none}14%{transform:scale(1.14,.77)}36%{transform:translateY(-19%) rotate(-12deg) scale(.92,1.13)}62%{transform:scale(1.08,.9)}78%{transform:translateY(-5%) rotate(4deg)}}
+ @keyframes z-recoil {20%,66%{transform:translateX(-8%)}42%,80%{transform:translateX(6%)}100%{transform:none}}
+}
+@media(prefers-reduced-motion:reduce){[data-sea-state],[data-sea-state]::after{transition:none!important}}
