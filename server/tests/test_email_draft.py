@@ -109,6 +109,53 @@ class EmailDraftTest(unittest.TestCase):
         self.assertEqual(session.updated[0][0], draft_id)
         self.assertEqual(session.updated[0][1]["status"], "sent")
 
+    def test_refused_local_mailbox_retains_edited_card(self):
+        import asyncio
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from openmuse.api.drafts import router
+        from openmuse.auth import current_user
+
+        asyncio.run(email_tools.draft_email.function(
+            self.ctx, to=["study@example.test"], subject="原主题", body="初稿"))
+        original = self.ctx.messages[-1]
+        edits = {"subject": "新主题", "body": "新正文\n" + "> 原文\n" * 500 + "尾行"}
+        session = FakeSession()
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[current_user] = lambda: self.user
+        with patch.object(email_tools.smtplib, "SMTP", side_effect=ConnectionRefusedError("offline")) as smtp, \
+             patch("openmuse.api.common.open_session", AsyncMock(return_value=session)), \
+             TestClient(app) as client:
+            response = client.post(f"/api/drafts/{original.id}/send", json={"draft": edits})
+            smtp.assert_called_once()
+            self.assertFalse(response.is_success)
+            stored = self.db.draft(original.id, self.user.id)
+            self.assertEqual(stored["status"], "editable")
+            self.assertEqual(stored["draft"]["body"], edits["body"])
+            self.assertEqual(session.updated, [(original.id, {**original.data, "draft": stored["draft"]})])
+            self.assertIn("未发送", session.added[-1].data["text"])
+            self.assertIn("本机测试邮箱", session.added[-1].data["text"])
+            self.assertEqual(response.status_code, 503)
+            closed = client.post(f"/api/drafts/{original.id}/discard")
+            self.assertTrue(closed.is_success)
+            self.assertEqual(session.updated[-1][1]["status"], "discarded")
+            smtp.assert_called_once()
+
+    def test_readback_error_does_not_invite_resubmission(self):
+        import asyncio
+        asyncio.run(email_tools.draft_email.function(
+            self.ctx, to=["study@example.test"], subject="本地测试", body="正文"))
+        session = FakeSession()
+        with patch.object(email_tools.smtplib, "SMTP") as smtp, \
+             patch.object(email_tools, "_readback", side_effect=ConnectionRefusedError()), \
+             patch("openmuse.api.common.open_session", AsyncMock(return_value=session)):
+            with self.assertRaises(ConnectionRefusedError):
+                asyncio.run(email_tools.send_draft_async(self.user, self.ctx.messages[-1].id))
+            smtp.return_value.__enter__.return_value.send_message.assert_called_once()
+            self.assertEqual(session.added, [])
+            self.assertEqual(session.updated, [])
+
     def test_discard_updates_same_message(self):
         import asyncio
         asyncio.run(email_tools.draft_email.function(

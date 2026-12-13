@@ -192,12 +192,38 @@ async def send_draft_async(user: User, draft_id: str, patch: dict | None = None)
     sender = draft.get("from") or f"assistant-u{user.id}@orca.test"
     message = _message(draft, sender, recipients[0])
 
+    class MailboxUnavailable(Exception):
+        pass
+
     def deliver() -> dict | None:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
+        try:
+            connection = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
+        except OSError as exc:
+            # Only a failed connection proves that submission never started.
+            raise MailboxUnavailable from exc
+        with connection as smtp:
             smtp.send_message(message)
         return _readback(message["Message-ID"].strip("<>"), recipients[0])
 
-    receipt = await asyncio.to_thread(deliver)
+    try:
+        receipt = await asyncio.to_thread(deliver)
+    except MailboxUnavailable:
+        from openmuse.api.common import open_session
+        chat = state.db.chat(row["chat_id"])
+        notice = "本机测试邮箱连接失败，邮件未发送。"
+        if chat is not None:
+            session = await open_session(chat)
+            latest = state.db.draft(draft_id, user.id)
+            if latest and latest["status"] == "editable" and latest["draft"] == draft:
+                await session.update_message(row["message_id"], data={
+                    "draft": draft, "groupId": latest.get("group_id"), "status": "editable",
+                    "route": latest.get("route"), "verified": latest.get("verified"),
+                    "environment": "本机 Mailpit 测试邮箱",
+                })
+                await session.add_message(CustomMessage("openmuse.acknowledgement", data={
+                    "text": notice + "草稿已保留，连接恢复后可在原卡片重试。"
+                }))
+        raise ToolError(notice, code="mailbox_unavailable") from None
     result = {"message_id": message["Message-ID"].strip("<>"),
               "mailpit_id": receipt.get("ID") if receipt else None,
               "recipient": recipients[0], "subject": draft["subject"],

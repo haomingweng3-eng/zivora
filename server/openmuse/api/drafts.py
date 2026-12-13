@@ -24,6 +24,8 @@ async def send_draft(draft_id: str, body: SendDraftIn | None = None, user: User 
         raise
     except Exception as exc:
         code = getattr(exc, "code", None)
+        if code == "mailbox_unavailable":
+            raise HTTPException(503, str(exc)) from None
         status = 404 if code == "not_found" else 409 if code in {"draft_discarded", "draft_sent", "missing_recipient"} else 500
         raise HTTPException(status, str(exc)) from None
 
