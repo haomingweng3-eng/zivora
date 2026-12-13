@@ -151,3 +151,18 @@
 .z-species canvas{width:42px}
 .z-character footer{margin-top:12px;justify-content:flex-end}
 .z-character footer button:last-child{background:white;color:black;padding:8px 20px;border-radius:20px}
+.z-event{box-sizing:border-box;max-width:100%;width:420px;padding:18px 20px;margin-top:6px;border-radius:18px;background:var(--z-surface);font:14px system-ui;color:inherit;border:1px solid var(--z-line);font-variant-numeric:tabular-nums}
+.z-event :is(header,footer,.dates,.hours){display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.z-event strong{font-size:17px;overflow-wrap:anywhere}
+.z-event .place,.z-event output,.z-event .hours{color:var(--z-muted);font-size:12px}
+.z-event .place{margin:5px 0 16px}
+.z-event input,.z-event button{border:none;color:inherit;font:inherit;background:transparent;cursor:pointer}
+.z-event .dates input{padding:5px 4px;background:#8881;border-radius:6px}
+.z-event .track{margin-top:18px;background:repeating-linear-gradient(90deg,#9995 0 1px,transparent 1px calc(100% / 24));height:24px}
+.z-event input[type=range]{width:100%;height:24px;padding:0;margin:0;appearance:none;cursor:grab}
+.z-event input::-webkit-slider-thumb{appearance:none;width:max(10px,var(--length));height:24px;background:#6db9ed;border-radius:5px}
+.z-event .hours{margin:5px 0 18px}
+.z-event output{margin-right:auto}
+.z-event footer button:last-child{background: #edf4fa;color:#121519;border-radius:20px;padding:8px 13px}
+[data-calendar] [data-variant=unknown]>span{display:none!important}
+[data-calendar] [data-variant=unknown]::before{content:"ICS";font:600 12px system-ui;color:#71b6ea;border:1px solid;border-top-width:4px;border-radius:5px;padding:3px}

@@ -326,10 +326,17 @@
       if (message.superseded) continue;
       const timestampMs = (message.created_at ?? Date.now() / 1000) * 1000;
       if (message.kind === 'openmuse.choice' && message.data?.answers?.length) {
-        const {question, options, answers, multi} = message.data;
+        const {question, options, answers} = message.data;
+        // Completed widgets render a single label, even for multi-select.
+        const selected = answers[0];
+        if (answers.length>1) {
+          entries.push({kind:'send-message',id:message.id,timestampMs,
+            message:{type:'text',content:question+'\n'+answers.map(label=>'✓ '+label).join('\n')}});
+          continue;
+        }
         entries.push({kind: 'send-message', id: message.id, timestampMs,
-          respondedValue: multi ? JSON.stringify(answers) : answers[0],
-          message: {type: 'widget', widget: {prompt: question, multiSelect: multi,
+          respondedValue: selected,
+          message: {type: 'widget', widget: {prompt: question, multiSelect: false,
             options: options.map(label => ({label, value: label}))}}});
         continue;
       }
@@ -975,6 +982,14 @@
     }
     const rowFor = id => document.querySelector('[data-row-key^="file-' + CSS.escape(id) + '@"]');
     for (const file of watched.artifacts) {
+      if (file.mime === 'text/calendar' && file.size < 200000) {
+        const block = rowFor(file.id)?.querySelector('.sand-message-block');
+        if (block && !block.dataset.calendar) {
+          block.dataset.calendar = file.id;
+          import('./calendar/event.js').then(({mount})=>mount(block,file,request,insertDraft))
+            .catch(()=>{ /* The original download remains available. */ });
+        }
+      }
       const newest = latest.get(file.series_id);
       if (!newest) continue;
       const row = rowFor(file.id);
