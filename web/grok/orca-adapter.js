@@ -975,7 +975,10 @@
         if (target) {
           target.scrollIntoView({block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'});
           target.focus({preventScroll: true});
-        } else download(filePath(newest), newest.name);
+        } else {
+          badge.textContent = '下载最新版';
+          badge.onclick = e => { e.stopPropagation(); download(filePath(newest), newest.name); };
+        }
       };
       row.querySelector('.zivora-revision')?.remove();
       card.dataset.latest = newest.id;
