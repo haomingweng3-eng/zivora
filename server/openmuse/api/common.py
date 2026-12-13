@@ -11,7 +11,7 @@ from work_agent_sdk import SRT, Session, Workspace
 
 from openmuse import policy
 from openmuse.db import Chat, User
-from openmuse.resources import local_srt_binary, session_resources
+from openmuse.resources import execution_target, local_srt_binary, same_target, session_resources
 from openmuse.state import app_state
 
 
@@ -59,6 +59,7 @@ async def current_requests(session: Session) -> list:
 async def create_chat(user: User, title: str, *, hidden: bool = False, bot_id: str | None = None, metadata: dict | None = None, member_ids: list[str] | None = None) -> Chat:
     state = app_state()
     assert state.runner is not None and state.relay is not None
+    session_metadata = {**(metadata or {}), "user_id": user.id, "node": state.settings.node}
     if metadata and metadata.get("delegation_job"):
         path = state.settings.data_dir / "delegation-workspaces" / str(user.id) / metadata["delegation_job"]
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -67,10 +68,11 @@ async def create_chat(user: User, title: str, *, hidden: bool = False, bot_id: s
         if not hidden and bot_id is None:
             bot_id = state.db.ensure_default_bot(user.id)["id"]
         resources = session_resources(user, state.settings, bot_id)
+        session_metadata["execution_target"] = execution_target(user, state.settings)
     session = await state.runner.new_session(
         "openmuse",
         resources=resources,
-        metadata={"user_id": user.id, "node": state.settings.node, **(metadata or {})},
+        metadata=session_metadata,
     )
     chat = state.db.add_chat(session.id, user.id, title, hidden=hidden, bot_id=bot_id, member_ids=member_ids or [])
     state.relay.track_chat(chat.id, user.id)
@@ -85,9 +87,11 @@ async def utility_chat(user: User) -> Chat:
         if chat is not None:
             session = await open_session(chat)
             info = await session.info()
-            if info.metadata.get("node", "device") == state.settings.node:
+            if (same_target(info.metadata, user, state.settings)
+                    and info.metadata.get("utility_profile") == int(user.settings.get("browser_profile") or 1)):
                 return chat
-    chat = await create_chat(user, "Remote control", hidden=True)
+    chat = await create_chat(user, "Remote control", hidden=True,
+                             metadata={"utility_profile": int(user.settings.get("browser_profile") or 1)})
     db.set_utility_chat(user.id, chat.id)
     return chat
 

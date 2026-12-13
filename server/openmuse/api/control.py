@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from work_agent_sdk import BrowserService
+from work_agent_sdk import BrowserService, ToolError
 
 from openmuse.api.common import open_session, own_chat, utility_chat
 from openmuse.auth import CurrentUser, websocket_user
@@ -58,7 +58,8 @@ async def browser_status(chat_id: str, user: User = CurrentUser):
     chat = own_chat(user, chat_id)
     runner = app_state().runner
     assert runner is not None
-    available = (await device_snapshot(user))["capabilities"]["browser"]
+    session = await open_session(chat)
+    available = (await device_snapshot(user))["capabilities"]["browser"] and await session.resource_allowed("browser")
     attached = available and runner.service(BrowserService).attached(chat.id)
     return {"available": available, "browser": "attached" if attached else "idle" if available else "unavailable"}
 
@@ -66,15 +67,20 @@ async def browser_status(chat_id: str, user: User = CurrentUser):
 @router.post("/api/control/wake/{chat_id}")
 async def wake_browser(chat_id: str, user: User = CurrentUser):
     chat = own_chat(user, chat_id)
-    if not (await browser_status(chat_id, user))["available"]:
+    if not (await device_snapshot(user))["capabilities"]["browser"]:
         raise HTTPException(409, "工作电脑浏览器当前不可用。")
     session = await open_session(chat)
-    resource = await session.browser()
+    try:
+        resource = await session.browser()
+    except ToolError as error:
+        raise HTTPException(409, error.message) from error
     if resource is None:
         raise HTTPException(409, "该对话没有配置工作浏览器。")
     try:
         async with asyncio.timeout(38):
             context = await resource.browser_context()
+            if not await session.resource_allowed("browser"):
+                raise PermissionError("Browser no longer available")
             await context.tab(resource.owner)
     except Exception as error:
         raise HTTPException(503, "工作浏览器暂时打不开，请重试。") from error
@@ -144,20 +150,8 @@ async def control(websocket: WebSocket):
         if viewed_session is None:
             await websocket.close(code=4404)
             return
-    elif work_id is None:
-        async def has_resource(candidate) -> bool:
-            try:
-                resource = await (candidate.computer() if target == "computer" else candidate.browser())
-                return resource is not None
-            except Exception:
-                return False
-
-        if not await has_resource(viewed_session):
-            for child in reversed(await session.children()):
-                if await has_resource(child):
-                    viewed_session = child
-                    break
-
+    # Only an explicit work ID or an actual takeover can select a child.
+    # Never probe/bind other workers to find an available replacement.
     await websocket.accept()
     snapshot = await device_snapshot(user)
     if not snapshot["capabilities"]["screen" if target == "computer" else "browser"]:
@@ -168,7 +162,12 @@ async def control(websocket: WebSocket):
         await websocket.close()
         return
 
-    resource = await (viewed_session.computer() if target == "computer" else viewed_session.browser())
+    try:
+        resource = await viewed_session.resource(target)
+    except ToolError as error:
+        await websocket.send_json({"type": "closed", "reason": error.message})
+        await websocket.close()
+        return
     if resource is None:
         await websocket.send_json({"type": "closed", "reason": "Not available in this chat"})
         await websocket.close()
@@ -177,6 +176,11 @@ async def control(websocket: WebSocket):
     on_computer = target == "computer"
     to_args = _computer_args if on_computer else _browser_args
     finished = False
+
+    async def still_allowed() -> bool:
+        # Do not keep using the initial request's User snapshot after
+        # revocation or re-pairing, even on an already-open connection.
+        return await viewed_session.resource_allowed(target)
 
     async def push_frames() -> None:
         for attempt in range(2):
@@ -190,7 +194,7 @@ async def control(websocket: WebSocket):
             except Exception as exc:
                 error = exc
             logger.info("Live view interrupted: %s", error)
-            if on_computer or attempt or not online(user):
+            if on_computer or attempt or not online(user) or not await still_allowed():
                 reason = str(error) if isinstance(error, LiveViewError) else "工作电脑连接中断，请重试。"
                 with contextlib.suppress(Exception):
                     await websocket.send_json({"type": "closed", "reason": reason})
@@ -199,7 +203,11 @@ async def control(websocket: WebSocket):
             await websocket.send_json({"type": "phase", "phase": "reconnecting_browser"})
 
     async def open_tab() -> None:
+        if not await still_allowed():
+            raise LiveViewError("原工作电脑已不可用。")
         context = await resource.browser_context()
+        if not await still_allowed():
+            raise LiveViewError("原工作电脑已不可用。")
         tab = await context.tab(resource.owner)
         if takeover is None or tab.page.url != "about:blank":
             return
@@ -211,7 +219,7 @@ async def control(websocket: WebSocket):
             # A Runner restart can discard tab ownership while preserving the
             # browser profile. Restore the pending page only when actually viewed.
             async with state.browser_handoff.agent_action(user.id, resource.owner) if watching else contextlib.nullcontext():
-                if tab.page.url == "about:blank":
+                if tab.page.url == "about:blank" and await still_allowed():
                     await resource.perform("navigate", {"url": previous_url, "tab_id": tab.id})
 
     async def _push_frames() -> None:
@@ -248,6 +256,8 @@ async def control(websocket: WebSocket):
                 return
             except TimeoutError:
                 raise LiveViewError("No picture from your computer. Try again.") from None
+            if not await still_allowed():
+                raise LiveViewError("原工作电脑已不可用。")
             first = False
             if on_computer:
                 meta = {
@@ -299,6 +309,9 @@ async def control(websocket: WebSocket):
         pushing = asyncio.create_task(push_frames())
         while True:
             message = await websocket.receive_json()
+            if not await still_allowed():
+                await websocket.send_json({"type": "closed", "reason": "原工作电脑已不可用。"})
+                break
             kind = message.get("type")
             if kind == "done":
                 finished = True
@@ -342,7 +355,7 @@ async def control(websocket: WebSocket):
             with contextlib.suppress(Exception):
                 await resource.release_control()
 
-    if finished and request_id and not watching:
+    if finished and request_id and not watching and await still_allowed():
         try:
             await session.answer(request_id, {"done": True}).queued()
             await websocket.send_json({"type": "handed_back"})

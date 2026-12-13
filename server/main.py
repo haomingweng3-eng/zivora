@@ -23,7 +23,7 @@ from openmuse.config import load_settings  # noqa: E402
 from openmuse.db import Database  # noqa: E402
 from openmuse.relay import Relay  # noqa: E402
 from openmuse import routines  # noqa: E402
-from openmuse.resources import OpenMuseStore  # noqa: E402
+from openmuse.resources import OpenMuseStore, guard_resource  # noqa: E402
 from openmuse.state import AppState, set_app_state  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -44,9 +44,11 @@ async def lifespan(app: FastAPI):
     agent = build_agent(settings, model)
 
     nodes: list = [Local(), *[Device(user.device, wait=20) for user in db.users()]]
-    runner = Runner(agents=[agent], data_dir=str(settings.runner_dir), nodes=nodes, store=OpenMuseStore(settings, db))
+    runner = Runner(agents=[agent], data_dir=str(settings.runner_dir), nodes=nodes,
+                    store=OpenMuseStore(settings, db), resource_guard=guard_resource)
+    # The runner can resume existing work during startup.
+    state.runner = runner
     async with runner:
-        state.runner = runner
         relay = Relay(state)
         state.relay = relay
         relay.start()

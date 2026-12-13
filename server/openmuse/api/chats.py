@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -367,6 +368,23 @@ def _size(size: int) -> str:
     return f"{size / 1024 / 1024:.1f} MB"
 
 
+# Only route visible addresses. Keep the original message intact for the model.
+_ROOM_LITERAL = re.compile(
+    r"(?<!`)(`{1,3})(?!`)[\s\S]*?(?<!`)\1(?!`)"
+    r"|「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’"
+    r'|"(?:\\.|[^"\\])*"'
+    r"|(?<![A-Za-z])'(?:\\.|[^'\\])*'(?![A-Za-z])"
+    r"|(?<=\w)[@＠][\w-]+(?:\.[\w-]+)+"
+)
+
+
+def _room_mentions(text: str, names: list[str]) -> set[str]:
+    if not names:
+        return set()
+    visible = _ROOM_LITERAL.sub(" ", text)
+    return set(re.findall(r"[@＠](" + "|".join(map(re.escape, names)) + ")", visible))
+
+
 @router.post("/chats/{chat_id}/messages")
 async def post_message(chat_id: str, body: MessageIn, user: User = CurrentUser):
     chat = own_chat(user, chat_id)
@@ -427,9 +445,8 @@ async def post_message(chat_id: str, body: MessageIn, user: User = CurrentUser):
     session = await open_session(chat)
     message = UserMessage(content=content)
     members = [state.db.bot(user.id, member) for member in dict.fromkeys(chat.member_ids)]
-    import re
     names = sorted({m["name"] for m in members if m}, key=len, reverse=True)
-    mentions = set(re.findall(r"[@＠](" + "|".join(map(re.escape, names)) + ")", text)) if names else set()
+    mentions = _room_mentions(text, names)
     called = [member for member in members if member and member["name"] in mentions]
     if len(called) > len(mentions):
         raise HTTPException(409, "群里有重名成员，请先区分成员名称。")
