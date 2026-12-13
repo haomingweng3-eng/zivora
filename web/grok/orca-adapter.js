@@ -343,6 +343,11 @@
           ...(data.result && { draftSendResult: data.result }) });
         continue;
       }
+      if (message.kind === 'openmuse.collection') {
+        entries.push({ kind: 'send-message', id: message.id, timestampMs,
+          message: { type: 'text', content: '芝加哥艺术博物馆 · 开放馆藏' } });
+        continue;
+      }
       if (message.kind === 'openmuse.richcard' && message.data?.content && message.data?.cards) {
         entries.push({ kind: 'send-message', id: message.id, timestampMs,
           message: { type: 'text', content: message.data.content, cards: message.data.cards } });
@@ -427,7 +432,12 @@
 
   function currentTranscript(current) {
     const messages = [...current.messages.values()].filter(message => !isSilentPass({ message }));
-    if (current.notice) messages.push(current.notice);
+    if (current.notice) {
+      const notice = current.notice;
+      const failed = messages.findLastIndex(m => m.turn_id && notice.id === 'error-' + m.turn_id);
+      if (failed < 0) messages.push(notice);
+      else messages.splice(failed + 1, 0, { ...notice, created_at: messages[failed].created_at + 0.001 });
+    }
     return transcript({ chatId: current.chatId, messages,
       requests: [...current.requests.values()] }, current.artifacts);
   }
@@ -438,6 +448,7 @@
   }
 
   function mapActivity(phase, tool, args = {}) {
+    if (tool === 'explore_collection') return mapActivity('working', 'set_status', { text: '正在查找馆藏作品' });
     if (!tool) {
       if (phase === 'thinking') {
         return { verb: 'thinking', textKind: 'thinking', text: '正在仔细思考', icon: { kind: 'glyph', name: 'thinking-medium' } };
@@ -733,7 +744,7 @@
     }
     if (data.error || ['error', 'rejected'].includes(data.state)) {
       const exhausted = ['insufficient_balance', 'insufficient_quota'].includes(data.error?.code) ||
-        /insufficient (balance|quota)|余额不足|额度不足/i.test(data.error?.message ?? '');
+        /402 Payment Required|insufficient (balance|quota)|余额不足|额度不足/i.test(data.error?.message ?? '');
       showFailure(current, 'error-' + (data.turn_id ?? current.chatId), exhausted
         ? '模型额度不足，这条消息已保存。'
         : data.state === 'rejected' ? '这条请求被安全规则拦截。' : '这轮没能完成，你的消息已保存，可以重试。');
@@ -862,7 +873,86 @@
     if (line.hidden) line.hidden = false;
   }
 
+  function insertDraft(text) {
+    const field = document.querySelector('.sand-prompt-field[contenteditable=true]');
+    if (!field) return;
+    field.focus();
+    const selection = window.getSelection();
+    selection.selectAllChildren(field);
+    selection.collapseToEnd();
+    document.execCommand('insertText', false, (field.innerText.trim() ? ' ' : '') + text);
+  }
+
+  function galleryNode(tag, text, action) {
+    const el = document.createElement(tag);
+    if (text) el.textContent = text;
+    if (action) el.onclick = action;
+    return el;
+  }
+
+  function museumImage(work) {
+    const img = galleryNode('img');
+    img.alt = work.alt || work.title;
+    img.referrerPolicy = 'no-referrer';
+    img.src = '/api/collection/images/' + encodeURIComponent(work.image);
+    img.onerror = () => img.replaceWith(galleryNode('small', '图片加载失败，仍可查看出处'));
+    return img;
+  }
+
+  function inspectWorks(works, index) {
+    const dialog = galleryNode('dialog');
+    dialog.className = 'zivora-viewer';
+    dialog.setAttribute('aria-label', '馆藏作品');
+    const art = galleryNode('figure');
+    const source = galleryNode('a', '馆方原文 ↗');
+    source.target = '_blank';
+    source.rel = 'noreferrer';
+    const counter = galleryNode('span');
+    function show(delta) {
+      index = (index + delta + works.length) % works.length;
+      const w = works[index];
+      source.href = 'https://www.artic.edu/artworks/' + w.id;
+      art.replaceChildren(museumImage(w), galleryNode('strong', w.title),
+        galleryNode('small', [w.artist, w.date, w.medium].filter(Boolean).join(' · ')));
+      counter.textContent = (index + 1) + ' / ' + works.length;
+    }
+    const bar = galleryNode('footer');
+    bar.append(galleryNode('button', '←', () => show(-1)), counter,
+      galleryNode('button', '→', () => show(1)), source, galleryNode('button', '引用到对话', () => {
+        dialog.close();
+        insertDraft('《' + works[index].title.split(' (')[0] + '》 ' + source.href + ' ');
+      }));
+    dialog.onkeydown = e => {
+      if (e.key === 'ArrowLeft') show(-1);
+      if (e.key === 'ArrowRight') show(1);
+    };
+    dialog.onclose = () => dialog.remove();
+    dialog.append(galleryNode('button', '关闭', () => dialog.close()), art, bar);
+    document.body.append(dialog);
+    show(0);
+    dialog.showModal();
+  }
+
+  function syncCollection() {
+    for (const m of watched?.messages.values() ?? []) {
+      if (m.kind !== 'openmuse.collection' || !m.data?.works?.length) continue;
+      const row = document.querySelector('[data-row-key^="' + CSS.escape(m.id) + '@"]');
+      const block = row?.querySelector('.sand-message-block, .sand-row-content');
+      if (!block || block.querySelector('.zivora-gallery')) continue;
+      const grid = galleryNode('div');
+      grid.className = 'zivora-gallery';
+      m.data.works.forEach((w, i) => {
+        const button = galleryNode('button', '', () => inspectWorks(m.data.works, i));
+        button.append(museumImage(w), galleryNode('strong', w.title),
+          galleryNode('small', [w.artist, w.date].filter(Boolean).join(' · ')));
+        grid.append(button);
+      });
+      block.append(grid);
+    }
+  }
+
   function syncSidebarSleeping() {
+    syncCollection();
     const mode = tideMode(watched);
     const face = mode === 'waiting' ? 'waiting' : mode ? 'working' : 'idle';
     syncTide(mode);
@@ -883,6 +973,7 @@
         const friend = document.createElement('i');
         oceanMark(friend, 'ocean', 'idle');
         greeting.append(friend, '知意而行 · Zivora');
+        greeting.append(galleryNode('button', '探索馆藏 ↗', () => insertDraft('/馆藏 ')));
         chat.append(greeting);
       }
     }

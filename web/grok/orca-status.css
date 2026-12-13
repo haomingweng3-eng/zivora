@@ -203,3 +203,21 @@
     to {transform:none; opacity:1}
   }
 }
+.zivora-welcome button,.zivora-viewer button,.zivora-gallery button {
+  pointer-events:auto;cursor:pointer;color:inherit;font:inherit;background:none;border:0;padding:0;
+}
+.zivora-welcome button {font-size:14px;color:#95b8bb}
+.zivora-gallery {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 10px;width:min(520px,48vw);margin:10px 0}
+.zivora-gallery button {text-align:left;overflow:hidden}
+.zivora-gallery img {display:block;width:100%;aspect-ratio:1.65;object-fit:cover;border-radius:12px;background:#252525;transition:filter .2s}
+.zivora-gallery button:hover img {filter:brightness(1.14)}
+.zivora-gallery :is(strong,small),.zivora-viewer :is(strong,small) {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:15px;font-weight:500;margin-top:6px}
+.zivora-gallery small,.zivora-viewer small {font-size:13px;opacity:.7;margin-top:2px}
+.zivora-viewer {margin:auto;border:1px solid #ffffff18;border-radius:22px;padding:18px;background:#181818;color:#eee;width:min(90vw,840px);font:14px system-ui}
+.zivora-viewer::backdrop {background:#000b;backdrop-filter:blur(9px)}
+.zivora-viewer figure {margin:10px 0 18px;text-align:center}
+.zivora-viewer img {width:100%;height:60vh;object-fit:contain}
+.zivora-viewer footer {display:flex;align-items:center;gap:10px}
+.zivora-viewer a {margin-left:auto;color:#bddddd}
+.zivora-viewer button {padding:7px 12px;background:#ffffff12;border-radius:30px}
+.zivora-viewer footer button:last-child {background:white;color:#151515}

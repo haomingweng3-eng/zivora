@@ -408,6 +408,23 @@ async def post_message(chat_id: str, body: MessageIn, user: User = CurrentUser):
 
     session = await open_session(chat)
     message = UserMessage(content=content)
+    if text.split()[:1] in (["/馆藏"], ["/art"]) and not body.attachments and not body.edit_artifact:
+        from work_agent_sdk import ToolError
+        from openmuse.collection_search import collection_message
+
+        query = " ".join(text.split()[1:])
+        await session.add_message(CustomMessage("openmuse.room_prompt", id=message.id,
+            data={"text": text}, for_model="用户检索馆藏：" + query))
+        try:
+            if not 2 <= len(query) <= 100:
+                raise ToolError("请输入 2 到 100 个字符，例如 /馆藏 Monet")
+            result = await collection_message(query)
+        except ToolError as exc:
+            result = CustomMessage("openmuse.acknowledgement", data={"text": str(exc).split("请不要")[0]})
+        await session.add_message(result)
+        state.db.touch_chat(chat.id, preview=text[:120])
+        state.relay.signal(user.id)
+        return {"ok": True, "queued": None, "message_id": message.id}
     members = [state.db.bot(user.id, member) for member in dict.fromkeys(chat.member_ids)]
     import re
     names = sorted({m["name"] for m in members if m}, key=len, reverse=True)
@@ -724,3 +741,19 @@ async def get_upload(upload_id: str, user: User = CurrentUser):
             "Content-Security-Policy": "sandbox",
         },
     )
+
+
+@router.get("/collection/images/{image_id}")
+async def collection_image(image_id: str):
+    """Serve public museum thumbnails from the desktop origin under COEP."""
+    import re
+    import httpx
+    from fastapi.responses import Response
+
+    if not re.fullmatch(r"[a-f0-9-]{36}", image_id):
+        raise HTTPException(404)
+    async with httpx.AsyncClient(timeout=18) as client:
+        result = await client.get(f"https://www.artic.edu/iiif/2/{image_id}/full/843,/0/default.jpg")
+    if result.status_code != 200 or result.headers.get("content-type") != "image/jpeg":
+        raise HTTPException(502)
+    return Response(result.content, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
