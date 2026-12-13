@@ -9,4 +9,18 @@ export OPENMUSE_DEMO_OPEN=1 OPENMUSE_DEMO_EMAIL=local@example.test
 mkdir -p "$OPENMUSE_DEVICE_WORKSPACE"
 PY="${PYTHON_BIN:-$PWD/.venv/bin/python}"
 cd server
+"$PY" - <<'LOCAL'
+import os
+import secrets
+from openmuse.auth import hash_password
+from openmuse.config import load_settings
+from openmuse.db import Database
+db = Database(load_settings().database)
+try:
+    email = os.environ["OPENMUSE_DEMO_EMAIL"]
+    if db.user_by_email(email) is None:
+        db.create_user(email, "本地用户", hash_password(secrets.token_urlsafe(32)))
+finally:
+    db.close()
+LOCAL
 exec "$PY" -m hypercorn main:app --bind "127.0.0.1:${PORT:-18876}"
