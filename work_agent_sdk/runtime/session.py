@@ -497,6 +497,10 @@ class Session:
     async def info(self) -> SessionInfo:
         return await self._sessions.info(await self._worker())
 
+    async def resource_allowed(self, name: str) -> bool:
+        """Check declaration and current runner policy without binding a resource."""
+        return (await self._worker()).resources.allowed(name)
+
     async def resource(self, name: str) -> Any:
         return await (await self._worker()).resources.get(name)
 

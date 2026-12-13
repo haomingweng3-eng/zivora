@@ -4,7 +4,7 @@ import contextlib
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +13,7 @@ from work_agent_sdk.core.errors import ConfigError
 from work_agent_sdk.core.events import Event, EventBus
 from work_agent_sdk.core.hooks import Hooks
 from work_agent_sdk.core.model import THINKING_LEVELS
-from work_agent_sdk.core.results import SessionConfig
+from work_agent_sdk.core.results import SessionConfig, SessionRecord
 from work_agent_sdk.core.secrets import KeyProvider, key_provider
 from work_agent_sdk.core.service import Service
 from work_agent_sdk.core.tool import Toolset, unwrap
@@ -46,9 +46,11 @@ class _Core:
         secret_key: KeyProvider | None,
         hooks: list[Hooks],
         tokens: DeviceTokens,
+        resource_guard: Callable[[SessionRecord, str], None] | None,
     ) -> None:
         self.data_dir = data_dir
         self.store = store
+        self.resource_guard = resource_guard
         self.secret_key = secret_key
         self.hooks = hooks
         self.bus = EventBus()
@@ -182,6 +184,9 @@ class Runner:
         hooks: Sequence[Hooks] = (),
         secret_key: str | KeyProvider | None = None,
         device_tokens: DeviceTokens | None = None,
+        # Optional, synchronous policy check. Raise ToolError to refuse a
+        # resource without binding it, including on subsequent cached uses.
+        resource_guard: Callable[[SessionRecord, str], None] | None = None,
     ) -> None:
         for hook in hooks:
             if not isinstance(hook, Hooks):
@@ -193,6 +198,7 @@ class Runner:
             store=store or LocalStore(self.data_dir),
             secret_key=key_provider(secret_key),
             hooks=list(hooks),
+            resource_guard=resource_guard,
             tokens=device_tokens or SqliteDeviceTokens(self.data_dir / "nodes" / "nodes.db"),
         )
 

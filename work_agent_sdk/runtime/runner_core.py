@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -8,6 +9,7 @@ if TYPE_CHECKING:
     from work_agent_sdk.core.events import Event, EventBus
     from work_agent_sdk.core.hooks import Hooks
     from work_agent_sdk.core.secrets import KeyProvider
+    from work_agent_sdk.core.results import SessionRecord
     from work_agent_sdk.core.service import NodeLookup, Service
     from work_agent_sdk.core.tool import Toolset
     from work_agent_sdk.store import Store
@@ -15,6 +17,7 @@ if TYPE_CHECKING:
 
 class RunnerCore(Protocol):
     store: Store
+    resource_guard: Callable[[SessionRecord, str], None] | None
     secret_key: KeyProvider | None
 
     @property

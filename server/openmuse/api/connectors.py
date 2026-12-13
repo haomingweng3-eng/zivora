@@ -5,6 +5,7 @@ import asyncio
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
+from work_agent_sdk import ToolError
 
 from openmuse.api.common import open_session, own_chat
 from openmuse.auth import CurrentUser
@@ -571,7 +572,10 @@ async def open_webmail(chat_id: str, user: User = CurrentUser):
     if not user.settings.get("mail", True) or not (await device_snapshot(user))["capabilities"]["browser"]:
         raise HTTPException(409, "请先开启网页邮箱和工作电脑浏览器。")
     session = await open_session(chat)
-    browser = await session.browser()
+    try:
+        browser = await session.browser()
+    except ToolError as error:
+        raise HTTPException(409, error.message) from error
     if browser is None:
         raise HTTPException(409, "该对话没有工作电脑。")
     handoff = app_state().browser_handoff
@@ -579,6 +583,8 @@ async def open_webmail(chat_id: str, user: User = CurrentUser):
         async with asyncio.timeout(25):
             await handoff.observe_plan(user.id, session.id)
             async with handoff.agent_action(user.id, session.id):
+                if not await session.resource_allowed("browser"):
+                    raise PermissionError("Browser no longer available")
                 await browser.perform("navigate", {"url": "https://mail.qq.com/"})
     except Exception as error:
         raise HTTPException(409, "QQ 邮箱暂时打不开，请检查工作电脑后重试。") from error
