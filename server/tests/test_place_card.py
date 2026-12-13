@@ -19,6 +19,7 @@ async def lookup(ctx, nodes, anchor=ANCHOR, query="测试站附近餐厅"):
             return httpx.Response(200, json={"features": [anchor]})
         assert str(request.url) == places.OVERPASS
         assert b"around%3A3000%2C30%2C120" in request.content
+        assert (b"tourism~" if "景点" in query else b"amenity%3Drestaurant") in request.content
         if nodes is None:
             return httpx.Response(503)
         return httpx.Response(200, json={"elements": nodes})
@@ -53,6 +54,36 @@ class NearbyTest(unittest.IsolatedAsyncioTestCase):
             ([], ANCHOR, "测试站附近餐厅"), (None, ANCHOR, "测试站附近餐厅"),
             ([{**NODE, "tags": {}}, {**NODE, "lat": 91}, {**NODE, "lat": 32}], ANCHOR, "测试站附近餐厅"),
             ([NODE], {}, "测试站附近餐厅"), ([NODE], ANCHOR, "附近餐厅"),
+        ]:
+            ctx = SimpleNamespace(add_message=AsyncMock())
+            with self.assertRaises(places.ToolError):
+                await lookup(ctx, nodes, anchor, query)
+            ctx.add_message.assert_not_awaited()
+
+    async def test_named_tourism_nodes_with_source_and_resolved_anchor(self):
+        ctx = SimpleNamespace(add_message=AsyncMock())
+        museum = {**NODE, "id": 43, "tags": {"name": "Test Museum", "name:zh": "样例博物馆",
+                                            "tourism": "museum", "addr:street": "新路"}}
+        view = {**NODE, "id": 44, "tags": {"name": "观海台", "tourism": "viewpoint"}}
+        facts = await lookup(ctx, [NODE, museum, museum, view], query="测试站附近景点")
+        msg = ui.Converter().message(ctx.add_message.await_args.args[0])
+        self.assertEqual(msg["kind"], "openmuse.richcard")
+        self.assertIn("样例市 · 测试站🚃 周边 3 公里 · 景点 2 处", facts)
+        self.assertIn("非排名，开放状态未核实", facts)
+        self.assertNotIn("食堂", facts)
+        a, b = msg["data"]["cards"]["items"][0]["card"]["places"]
+        self.assertEqual((a["name"], a["address"], a["note"]), ("样例博物馆", "新路", "博物馆"))
+        self.assertEqual(a["mapsUrl"], "https://www.openstreetmap.org/node/43")
+        self.assertEqual(b["category"], {"kind": "place", "type": "viewpoint"})
+        self.assertEqual(b["address"], "")
+        self.assertEqual(b["attributions"], [{"name": "OpenStreetMap contributors"}])
+
+    async def test_no_sights_when_missing_or_untrustworthy(self):
+        sight = {**NODE, "tags": {"tourism": "attraction", "name": "样例"}}
+        for nodes, anchor, query in [
+            ([NODE, {**sight, "lat": 30.1}, {**NODE, "tags": {"tourism": "museum"}}], ANCHOR, "测试站附近景点"),
+            (None, ANCHOR, "测试站附近景点"), ([], ANCHOR, "测试站附近景点"),
+            ([sight], {}, "测试站附近景点"), ([sight], ANCHOR, "附近景点"),
         ]:
             ctx = SimpleNamespace(add_message=AsyncMock())
             with self.assertRaises(places.ToolError):
