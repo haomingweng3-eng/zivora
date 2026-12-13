@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Orca 聊天区原型</title>
+<style>
+  html,body{margin:0;height:100%;background:#1c1c1c;color:#f5f5f5;font:14px/1.6 system-ui}
+  body{display:flex;flex-direction:row}
+  #side{width:190px;flex:0 0 190px;border-right:1px solid rgba(255,255,255,.1);overflow-y:auto;padding:8px}
+  #side .bot{padding:8px 10px;border-radius:9px;font-size:13px;cursor:pointer;color:rgba(255,255,255,.78)}
+  #side .bot:hover{background:rgba(255,255,255,.07)}
+  #side .bot[data-active="1"]{background:rgba(255,255,255,.12);color:#fff}
+  #col{flex:1 1 auto;min-width:0;display:flex;flex-direction:column}
+  #menu{position:fixed;z-index:99;min-width:150px;padding:5px;border-radius:10px;font-size:13px;
+    background:#242424;border:1px solid rgba(255,255,255,.14);box-shadow:0 8px 24px rgba(0,0,0,.4);display:none}
+  #menu button{display:block;width:100%;text-align:left;padding:6px 9px;background:none;border:0;border-radius:6px;
+    color:inherit;font:inherit;cursor:pointer}
+  #menu button:hover{background:rgba(255,255,255,.09)}
+  #mention{position:fixed;z-index:98;min-width:170px;max-height:220px;overflow-y:auto;padding:5px;border-radius:10px;
+    font-size:13px;background:#242424;border:1px solid rgba(255,255,255,.14);
+    box-shadow:0 8px 24px rgba(0,0,0,.4);display:none}
+  #mention .item{padding:6px 9px;border-radius:6px;cursor:pointer}
+  #mention .item[data-active="1"],#mention .item:hover{background:rgba(255,255,255,.1)}
+  header{padding:10px 16px;border-bottom:1px solid rgba(255,255,255,.1);font-size:13px;color:rgba(255,255,255,.6)}
+  #scroll{flex:1 1 auto;min-height:0;overflow-y:auto;padding:0 16px}
+  #inner{position:static}
+  .msg{max-width:min(640px,calc(100% - 0px));margin:10px 0}
+  .msg[data-role=user]{margin-left:auto;background:rgba(255,255,255,.08);border-radius:14px;padding:8px 12px}
+  .activity{display:flex;align-items:center;gap:12px;margin:12px 0 14px;font-size:15px;color:rgba(255,255,255,.72)}
+  .activity .eyes{display:flex;gap:3px;align-items:center;flex:0 0 auto}
+  .activity .eyes i{display:block;width:8.5px;height:15px;border-radius:5px;background:#8d8d8d;
+    animation:breathe 2.1s ease-in-out infinite}
+  .activity .eyes i:last-child{animation-delay:.15s}
+  @keyframes breathe{0%,100%{transform:scaleY(1);opacity:.82}50%{transform:scaleY(.82);opacity:1}}
+  .owner{display:inline-block;margin-bottom:4px;font-size:11.5px;padding:1px 8px;border-radius:999px;
+    background:rgba(108,182,255,.16);color:#8fc7ff}
+  .msg p{margin:0 0 8px}
+  .msg ul{margin:0 0 8px;padding-left:20px}
+  .msg table{border-collapse:collapse;margin:0 0 10px;font-size:13px}
+  .msg th,.msg td{border:1px solid rgba(255,255,255,.14);padding:4px 9px;text-align:left}
+  .msg th{background:rgba(255,255,255,.05)}
+  .msg code{background:rgba(255,255,255,.1);padding:1px 5px;border-radius:4px;font-size:12.5px}
+  .msg pre{background:rgba(0,0,0,.35);padding:10px 12px;border-radius:8px;overflow-x:auto}
+  .msg pre code{background:none;padding:0}
+  .msg blockquote{margin:0 0 8px;padding-left:12px;border-left:3px solid rgba(255,255,255,.2);color:rgba(255,255,255,.72)}
+  .msg a{color:#6cb6ff}
+  .media{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+  .media .item{display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:9px;
+    border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.04);font-size:12.5px}
+  .media img{max-width:180px;max-height:120px;border-radius:8px}
+  .cards{display:flex;gap:10px;flex-wrap:wrap;margin:8px 0}
+  .card{flex:1 1 240px;min-width:220px;border:1px solid rgba(255,255,255,.14);border-radius:12px;padding:10px 12px;background:rgba(255,255,255,.04)}
+  .card .kind{font-size:11px;color:rgba(255,255,255,.45);text-transform:uppercase;letter-spacing:.04em}
+  .card table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:6px}
+  .card th,.card td{border-bottom:1px solid rgba(255,255,255,.1);padding:3px 4px;text-align:left}
+  .card th{font-weight:500;color:rgba(255,255,255,.55)}
+  .ph{color:rgba(255,255,255,.35)}
+  footer{border-top:1px solid rgba(255,255,255,.1);padding:10px 16px}
+  #editor{min-height:44px;max-height:160px;overflow-y:auto;outline:none;padding:10px 12px;
+    border-radius:12px;background:rgba(255,255,255,.06);font:inherit}
+  #editor:empty:before{content:attr(data-placeholder);color:rgba(255,255,255,.35)}
+  .meta{font-size:12px;color:rgba(255,255,255,.4)}
+</style>
+</head>
+<body>
+<div id="side"></div>
+<div id="col">
+<header id="hdr">加载中…</header>
+<div id="scroll"><div id="inner"></div></div>
+<footer><div id="editor" contenteditable="true" role="textbox" data-placeholder="给 Bot 发消息"></div></footer>
+</div>
+<div id="menu"></div>
+<div id="mention"></div>
+<script>
+  const OVERSCAN = 1;          // 上下各留一屏
+  const EST = 80;              // 未测高度的估算值
+  const scroll = document.getElementById('scroll');
+  const inner = document.getElementById('inner');
+  const hdr = document.getElementById('hdr');
+  let items = [], heights = [], tops = [], total = 0;
+
+  function recompute() {
+    let acc = 0; tops = [];
+    for (let i = 0; i < items.length; i++) { tops.push(acc); acc += heights[i] || EST; }
+    total = acc; inner.style.height = total + 'px';
+  }
+
+  const COND = { Rain: '雨', Cloudy: '阴', Clear: '晴', PartlyCloudy: '多云', Snow: '雪', Fog: '雾', Windy: '大风' };
+  function cardHtml(card) {
+    const c = (card && card.card) || card || {};
+    const kind = c.kind || 'card';
+    // flights 的字段直接在 card 层（见 native_cards.flights 的返回），weather 等多包一层
+    const body = c[kind] || c;
+    const esc2 = v => esc(String(v ?? ''));
+    const box = inner => `<div class="card"><div class="kind">${esc(kind)}</div>${inner}</div>`;
+
+    if (kind === 'flights') {
+      const offers = body.offers || [];
+      const head = `<div style="font-size:13px;font-weight:600;margin:4px 0">${offers.length} 个航班方案</div>`;
+      const rows = offers.slice(0, 6).map(o => {
+        const legs = o.journeys || [];
+        const first = legs[0] || {};
+        const seg = first.segments ? first.segments[0] : (first.segment || {});
+        const mk = seg.marketing || {};
+        const price = ((o.price || {}).total || {});
+        const amount = price.minor != null ? (price.minor / 100) : '';
+        const dep = (seg.departLocal || '').slice(11, 16), arr = (seg.arriveLocal || '').slice(11, 16);
+        const route = `${(seg.origin || {}).iata || ''}→${(seg.destination || {}).iata || ''}`;
+        return `<tr><td>${esc2(mk.name || mk.iata || '')}</td><td>${esc2(seg.flightNumber || '')}</td>
+          <td>${esc(route)}</td><td>${esc(dep)}-${esc(arr)}</td>
+          <td>${esc2(seg.durationMin ? Math.round(seg.durationMin / 60) + 'h' + (seg.durationMin % 60) + 'm' : '')}</td>
+          <td>${esc2(amount)} ${esc(price.currency || '')}</td></tr>`;
+      }).join('');
+      const table = `<table><thead><tr><th>航司</th><th>航班</th><th>航线</th><th>时间</th><th>历时</th><th>价格</th></tr></thead><tbody>${rows}</tbody></table>`;
+      return box(head + table);
+    }
+
+    if (kind === 'weather') {
+      const cur = body.current || {};
+      const days = body.days || [];
+      const day = days[0] || {};
+      const head = `<div style="font-size:15px;font-weight:600;margin:4px 0">${esc(body.locationLabel || '')} · ${esc(COND[cur.conditionCode] || cur.conditionCode || '')} ${Math.round(cur.temperatureC ?? 0)}°C</div>`;
+      const meta = `<div class="ph" style="font-size:12px">体感 ${Math.round(cur.apparentC ?? 0)}°C · 湿度 ${Math.round((cur.humidity ?? 0) * 100)}% · 风 ${cur.windKph ?? 0} km/h</div>`;
+      const table = days.length ? `<table><thead><tr><th>日期</th><th>天气</th><th>最高</th><th>最低</th><th>降水</th></tr></thead><tbody>` +
+        days.slice(0, 5).map((d, i) => `<tr><td>${i === 0 ? '今天' : '第' + (i + 1) + '天'}</td><td>${esc(COND[d.conditionCode] || d.conditionCode || '')}</td><td>${Math.round(d.maxC ?? 0)}°</td><td>${Math.round(d.minC ?? 0)}°</td><td>${Math.round((d.precipChance ?? 0) * 100)}%</td></tr>`).join('') + '</tbody></table>' : '';
+      return box(head + meta + table);
+    }
+
+    // 通用：找第一层对象数组渲染成表
+    const list = Object.values(body).find(v => Array.isArray(v) && v.length && typeof v[0] === 'object');
+    if (list) {
+      const cols = Object.keys(list[0]).filter(k => typeof list[0][k] !== 'object').slice(0, 5);
+      return box('<table><thead><tr>' + cols.map(k => `<th>${esc(k)}</th>`).join('') + '</tr></thead><tbody>' +
+        list.slice(0, 8).map(it => '<tr>' + cols.map(k => `<td>${esc2(it[k])}</td>`).join('') + '</tr>').join('') + '</tbody></table>');
+    }
+    const flat = Object.entries(body).filter(([, v]) => typeof v !== 'object').slice(0, 8);
+    return box(flat.length
+      ? '<table><tbody>' + flat.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc2(v)}</td></tr>`).join('') + '</tbody></table>'
+      : '<div class="ph">（暂不支持该卡片布局）</div>');
+  }
+
+  // 原版状态文案（textKind → 中文），与 orca-adapter 的 OFFICIAL_STATUS 同一张表
+  const ACTIVITY_TEXT = {
+    searching_web: '正在四处查找', searching_hotels: '正在搜索酒店', searching_flights: '正在搜索航班',
+    searching_cars: '正在搜索车辆', checking_fare: '正在核对票价', checking_tables: '正在查看空位',
+    booking_table: '正在预订座位', reading_web: '正在阅读资料', reading_file: '正在读取文件',
+    drafting_file: '正在记下来', running_commands: '正在运行几条命令', on_its_computer: '正在四处点击',
+    on_your_computer: '正在你的电脑上工作', waiting_for_you: '需要你的输入', waiting_on_command: '正在等待结果',
+    messaging: '正在发送消息', browsing_web: '正在逐页浏览', coding: '正在写代码',
+    thinking: '正在仔细思考', working: '正在工作', generating_image: '正在生成穿搭图片',
+  };
+  function activityRow(kindOrText) {
+    const key = String(kindOrText || 'thinking');
+    const text = ACTIVITY_TEXT[key] || (key.includes('正在') ? key : ACTIVITY_TEXT.thinking);
+    return `<div class="activity" data-kind="${esc(key)}"><span class="eyes"><i></i><i></i></span><span>${esc(text)}</span></div>`;
+  }
+
+  function render() {
+    const top = scroll.scrollTop, h = scroll.clientHeight;
+    const lo = top - h * OVERSCAN, hi = top + h * (1 + OVERSCAN);
+    inner.innerHTML = '';
+    for (let i = 0; i < items.length; i++) {
+      const t = tops[i], bh = heights[i] || EST;
+      if (t + bh < lo || t > hi) {
+        const sp = document.createElement('div');
+        sp.style.height = bh + 'px';
+        sp.dataset.spacer = i;
+        inner.appendChild(sp);
+        continue;
+      }
+      const el = document.createElement('div');
+      el.className = 'msg';
+      el.dataset.role = items[i].role;
+      // 单张卡片渲染失败不能拖垮整条消息（之前一个类型错误让卡片凭空消失）
+      const cardsHtml = (items[i].cards || []).map(card => {
+        try { return cardHtml(card); }
+        catch (err) {
+          console.warn('[orca] card render failed', err);
+          const k = ((card && card.card) || card || {}).kind || 'card';
+          return `<div class="card"><div class="kind">${esc(String(k))}</div><div class="ph">这张卡片暂不支持显示</div></div>`;
+        }
+      }).join('');
+      const mediaHtml = (items[i].media || []).map(m => {
+        const label = esc(String(m.name || m.path || m.mime || '附件'));
+        const src = m.path ? `/api/canvas/asset?name=${encodeURIComponent(String(m.name || ''))}` : '';
+        return (m.kind === 'image' && src)
+          ? `<a class="item" href="${src}" target="_blank" rel="noopener"><img src="${src}" alt="${label}"><span>${label}</span></a>`
+          : `<span class="item">📎 ${label}</span>`;
+      }).join('');
+      const artHtml = (items[i].artifacts || []).map(a => {
+        const label = esc(String(a.name || a.id));
+        return `<a class="item" href="${esc(String(a.url || '#'))}" target="_blank" rel="noopener">📄 ${label}<span class="ph" style="margin-left:6px">${Math.round((a.size || 0) / 1024 * 10) / 10} KB</span></a>`;
+      }).join('');
+      const ownerHtml = items[i].owner ? `<div class="owner">${esc(String(items[i].owner))}</div>` : '';
+      el.innerHTML = ownerHtml + items[i].html
+        + (artHtml ? '<div class="media">' + artHtml + '</div>' : '')
+        + (mediaHtml ? '<div class="media">' + mediaHtml + '</div>' : '')
+        + (cardsHtml ? '<div class="cards">' + cardsHtml + '</div>' : '');
+      el.dataset.idx = i;
+      inner.appendChild(el);
+    }
+    measure();
+  }
+
+  function measure() {
+    let changed = false;
+    for (const el of inner.children) {
+      if (el.dataset.idx === undefined) continue;
+      const i = Number(el.dataset.idx);
+      const h = Math.round(el.getBoundingClientRect().height);
+      if (heights[i] !== h) { heights[i] = h; changed = true; }
+    }
+    if (changed) recompute();
+  }
+
+  let streamAbort = null;
+  async function watchStream(chatId) {
+    const { token, reload } = window.__ctx;
+    if (streamAbort) { try { streamAbort.abort(); } catch {} }
+    const ctrl = new AbortController();
+    streamAbort = ctrl;
+    try {
+      const resp = await fetch(`/api/chats/${chatId}/stream?after=0`, {
+        headers: { Authorization: 'Bearer ' + token, Accept: 'text/event-stream' },
+        signal: ctrl.signal,
+      });
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let pending = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        if (!/\n\n/.test(buf)) continue;
+        buf = buf.slice(buf.lastIndexOf('\n\n') + 2);
+        // 合并 300ms 内的多次事件，避免狂刷
+        if (pending) continue;
+        pending = setTimeout(() => { pending = 0; reload(); }, 300);
+      }
+    } catch (err) { /* abort 或断流，忽略 */ }
+  }
+
+  let raf = 0;
+  scroll.addEventListener('scroll', () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => { raf = 0; render(); });
+  });
+
+  const esc = t => t.replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
+  function inline(t) {
+    let x = esc(t);
+    x = x.replace(/`([^`]+)`/g, '<code>$1</code>');
+    x = x.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    x = x.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+    x = x.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    return x;
+  }
+  function md(text) {
+    const lines = String(text || '').split('\n');
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      // 围栏代码块
+      if (/^\s*```/.test(line)) {
+        const lang = line.replace(/^\s*```/, '').trim();
+        i++;
+        const buf = [];
+        while (i < lines.length && !/^\s*```/.test(lines[i])) { buf.push(lines[i]); i++; }
+        i++;
+        out.push(`<pre data-lang="${esc(lang)}"><code>${esc(buf.join('\n'))}</code></pre>`);
+        continue;
+      }
+      // 标题
+      const h = /^(#{1,4})\s+(.*)$/.exec(line);
+      if (h) { out.push(`<h${h[1].length + 2}>${inline(h[2])}</h${h[1].length + 2}>`); i++; continue; }
+      // 引用
+      if (/^\s*>\s?/.test(line)) {
+        const buf = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) { buf.push(lines[i].replace(/^\s*>\s?/, '')); i++; }
+        out.push('<blockquote>' + inline(buf.join(' ')) + '</blockquote>');
+        continue;
+      }
+      // GFM 表格：表头 + 分隔行 + 数据行
+      if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+        const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+        const head = cells(line);
+        i += 2;
+        const body = [];
+        while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { body.push(cells(lines[i])); i++; }
+        out.push('<table><thead><tr>' + head.map(h => `<th>${esc(h)}</th>`).join('') + '</tr></thead><tbody>' +
+          body.map(r => '<tr>' + r.map(c => `<td>${inline(c)}</td>`).join('') + '</tr>').join('') + '</tbody></table>');
+        continue;
+      }
+      // 列表
+      if (/^\s*[-*] /.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*] /.test(lines[i])) { items.push(lines[i].replace(/^\s*[-*] /, '')); i++; }
+        out.push('<ul>' + items.map(x => `<li>${inline(x)}</li>`).join('') + '</ul>');
+        continue;
+      }
+      if (line.trim()) out.push(`<p>${inline(line)}</p>`);
+      i++;
+    }
+    return out.join('') || '<p class="ph">（空）</p>';
+  }
+
+  (async () => {
+    let token = sessionStorage.getItem('orca.next.token') || localStorage.getItem('orca.cached.token') || '';
+    if (!token) {
+      const r = await fetch('/api/auth/demo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const d = await r.json(); token = d.token || '';
+      if (token) { sessionStorage.setItem('orca.next.token', token); localStorage.setItem('orca.cached.token', token); }
+    }
+    const chats = await (await fetch('/api/chats', { headers: { Authorization: 'Bearer ' + token } })).json();
+    const chat = chats.chats[0];
+    hdr.textContent = `原型 · 会话 ${chat.id.slice(0, 12)} · ${chat.preview || '（无预览）'}`;
+    // 真实转录（GET /api/chats/{id}/messages）
+    items = [];
+    try {
+      const t = await (await fetch(`/api/chats/${chat.id}/messages?limit=200`, { headers: { Authorization: 'Bearer ' + token } })).json();
+      window.__clearActivity && window.__clearActivity();
+      items = (t.messages || []).map(m => ({ role: m.role, html: md(m.text), cards: m.cards || [], media: m.media || [], owner: m.owner || '' }));
+      window.__artifacts = t.artifacts || [];
+      if (window.__artifacts.length) {
+        items.push({ role: 'assistant', html: `<p class="ph">本次会话产出 ${window.__artifacts.length} 个文件</p>`,
+          artifacts: window.__artifacts });
+      }
+      hdr.textContent += ` · 真实消息 ${items.length} 条 · 卡片 ${t.cards_found ?? 0} 张 · 产物 ${window.__artifacts.length} 个`;
+    } catch (e) { hdr.textContent += ' · 转录读取失败'; }
+    if (!items.length) items = [{ role: 'assistant', html: '<p class="ph">这个会话还没有消息</p>' }];
+    heights = new Array(items.length).fill(0);
+    recompute(); render();
+    document.querySelectorAll('[data-spacer]').forEach((s, i) => { if (i === 0) s.textContent = ''; });
+    window.__ctx = { chat, token, reload: async () => {
+      // 注意：必须读 window.__ctx.chat（切换会话后会更新），不能用初始闭包的 chat
+      const live = window.__ctx.chat;
+      const t = await (await fetch(`/api/chats/${live.id}/messages?limit=200`, { headers: { Authorization: 'Bearer ' + token } })).json();
+      window.__clearActivity && window.__clearActivity();
+      items = (t.messages || []).map(m => ({ role: m.role, html: md(m.text), cards: m.cards || [], media: m.media || [], owner: m.owner || '' }));
+      heights = items.map(() => 0); recompute(); scroll.scrollTop = scroll.scrollHeight; render();
+    } };
+    // 侧栏：Bot 列表 + 右键菜单
+    const side = document.getElementById('side');
+    const menu = document.getElementById('menu');
+    try {
+      try { window.__chats = (await (await fetch('/api/chats', { headers: { Authorization: 'Bearer ' + token } })).json()).chats || []; } catch { window.__chats = []; }
+      const bd = await (await fetch('/api/bots', { headers: { Authorization: 'Bearer ' + token } })).json();
+      side.innerHTML = '';
+      (bd.bots || []).forEach((b, idx) => {
+        const row = document.createElement('div');
+        row.className = 'bot';
+        row.dataset.botId = b.id;
+        row.dataset.active = idx === 0 ? '1' : '0';
+        row.textContent = b.name || b.title || '未命名';
+        // 群聊标记：该 Bot 对应的会话是群时显示「群」
+        const g = (window.__chats || []).find(c => c.bot_id === b.id && c.is_group);
+        if (g) {
+          const tag = document.createElement('span');
+          tag.textContent = '群';
+          tag.style.cssText = 'margin-left:6px;font-size:10px;padding:0 5px;border-radius:999px;background:rgba(255,255,255,.14);color:rgba(255,255,255,.7)';
+          row.appendChild(tag);
+        }
+        row.style.borderLeft = `3px solid ${b.color || 'transparent'}`;
+        side.appendChild(row);
+      });
+      side.addEventListener('click', async e => {
+        const row = e.target.closest('.bot');
+        if (!row) return;
+        [...side.querySelectorAll('.bot')].forEach(r => r.dataset.active = '0');
+        row.dataset.active = '1';
+        const botId = row.dataset.botId;
+        try {
+          const cs = await (await fetch('/api/chats', { headers: { Authorization: 'Bearer ' + token } })).json();
+          const all = cs.chats || [];
+          // 群聊会话的 bot_id 不一定等于成员 id，先按 is_group 匹配，再退回 bot_id
+          const target = all.find(c => c.is_group && (c.member_ids || []).includes(botId))
+            || all.find(c => c.bot_id === botId)
+            || all[0];
+          if (!target) return;
+          window.__ctx.chat = target;
+          hdr.textContent = `原型 · ${row.textContent} · 会话 ${target.id.slice(0, 12)}`;
+          await window.__ctx.reload();
+          scroll.scrollTop = 0;
+          render();
+        } catch (err) { hdr.textContent = '切换失败：' + err.message; }
+      });
+      side.addEventListener('contextmenu', e => {
+        const row = e.target.closest('.bot');
+        if (!row) return;
+        e.preventDefault();
+        menu.innerHTML = '';
+        const add = (label, fn) => { const btn = document.createElement('button'); btn.textContent = label; btn.onclick = () => { hide(); fn(); }; menu.appendChild(btn); };
+        const hide = () => { menu.style.display = 'none'; };
+        add('重命名 Bot', async () => {
+          const name = prompt('新的 Bot 名称', row.textContent);
+          if (!name) return;
+          await fetch('/api/bots/' + encodeURIComponent(row.dataset.botId), {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify({ name }),
+          });
+          row.textContent = name;
+        });
+        add('复制 ID', () => navigator.clipboard?.writeText(row.dataset.botId));
+        add('置顶', () => { side.prepend(row); });
+        add('删除', async () => {
+          if (!confirm(`删除「${row.textContent}」？`)) return;
+          await fetch('/api/bots/' + encodeURIComponent(row.dataset.botId), { method: 'DELETE', headers: { Authorization: 'Bearer ' + token } });
+          row.remove();
+        });
+        menu.style.display = 'block';
+        menu.style.left = e.clientX + 'px';
+        menu.style.top = e.clientY + 'px';
+      });
+      document.addEventListener('click', () => { menu.style.display = 'none'; });
+    } catch (e) { side.textContent = 'Bot 列表读取失败'; }
+
+    // @ 提及：输入 @ 弹出 Bot 列表
+    const mention = document.getElementById('mention');
+    let mentionBots = [];
+    try {
+      const bd2 = await (await fetch('/api/bots', { headers: { Authorization: 'Bearer ' + token } })).json();
+      mentionBots = bd2.bots || [];
+    } catch {}
+    function hideMention() { mention.style.display = 'none'; mention.innerHTML = ''; }
+    function showMention(filter) {
+      const q = (filter || '').toLowerCase();
+      const list = mentionBots.filter(b => (b.name || '').toLowerCase().includes(q)).slice(0, 8);
+      if (!list.length) return hideMention();
+      mention.innerHTML = '';
+      list.forEach((b, i) => {
+        const el = document.createElement('div');
+        el.className = 'item';
+        el.dataset.active = i === 0 ? '1' : '0';
+        el.textContent = b.name;
+        el.onclick = () => pick(b.name);
+        mention.appendChild(el);
+      });
+      const r = ed.getBoundingClientRect();
+      mention.style.left = r.left + 8 + 'px';
+      mention.style.top = (r.top - Math.min(220, list.length * 32 + 12) - 6) + 'px';
+      mention.style.display = 'block';
+    }
+    function pick(name) {
+      const text = ed.textContent.replace(/@[^@\s]*$/, '');
+      ed.textContent = text + '@' + name + ' ';
+      hideMention();
+      // 光标移末尾
+      const range = document.createRange();
+      range.selectNodeContents(ed); range.collapse(false);
+      const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    }
+    const pe = document.getElementById('editor');
+    pe.addEventListener('input', () => {
+      const m = /@([^@\s]*)$/.exec(pe.textContent);
+      if (m) showMention(m[1]); else hideMention();
+    });
+    pe.addEventListener('keydown', e => { if (e.key === 'Escape') hideMention(); });
+
+    const ed = document.getElementById('editor');
+    ed.addEventListener('keydown', async e => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        const text = ed.textContent.trim();
+        if (!text) return;
+        ed.innerHTML = '';
+        const { chat, token, reload } = window.__ctx;
+        // 先本地回显，避免等接口
+        items.push({ role: 'user', html: md(text) });
+        // 立刻显示"正在思考"状态行（原版那种小图标 + 呼吸点）
+        const activityIndex = items.length;
+        items.push({ role: 'assistant', html: activityRow('thinking'), isActivity: true });
+        heights.push(0, 0); recompute(); scroll.scrollTop = scroll.scrollHeight; render();
+        window.__clearActivity = () => {
+          const i = items.findIndex(x => x.isActivity);
+          if (i >= 0) { items.splice(i, 1); heights.splice(i, 1); recompute(); render(); }
+        };
+        try {
+          await fetch(`/api/chats/${chat.id}/messages`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify({ text }),
+          });
+          // SSE 增量：拿到任意事件就重载转录（比轮询省，且回复更早出现）
+          watchStream(chat.id);
+        } catch (err) { hdr.textContent = '发送失败：' + err.message; }
+      }
+    });
+  })();
+</script>
+</body>
+</html>

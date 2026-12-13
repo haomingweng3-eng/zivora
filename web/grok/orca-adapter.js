@@ -1,0 +1,2262 @@
+// Runs before the installed renderer. Only the Orca loopback service receives API calls.
+(() => {
+  const service = document.querySelector('meta[name="orca-api"]').content || location.origin;
+  const tokenKey = 'orca.next.token';
+  const themeKey = 'orca.renderer.theme';
+  const agents = new Map();
+  const push = new Set();
+  const accepted = new Map();
+  const noncesByMessage = new Map();
+  const pendingSends = new Map();
+  const fileNames = new Map();
+  const pendingRequests = new Map();
+  const retiredTitles = /^(?:new chat|新对话|桥接验收|QQ邮箱接管验收|对话体验验收|只读画面真实工作会话|网页联调助手|卧推讨论|bench(?:\b|-)|park bench\b|steer[ -]test|quiet-test|blockme|m1-test|policy-test|pathlib\s*(?:复现|复制)|(?:Python 文档研究|一句话了解我(?:的能力|能帮你什么))$|12306\s*(?:实测|Rail-Inflight Test)|高德地图实测)/i;
+  const colors = {
+    black: '#000000', brown: '#A27952', red: '#FF3E51', orange: '#FF781C',
+    yellow: '#FFAF38', lemon: '#FFD400', green: '#00C972', cyan: '#1CC3B0',
+    blue: '#2A92FE', violet: '#A97EFE', magenta: '#FF5EB1', gray: '#959595',
+  };
+  const nativeColors = new Map(Object.entries(colors).map(([name, hex]) => [hex, name]));
+  for (const [name, aliases] of Object.entries({
+    black: ['#FFFFFF'], brown: ['#855C36'], red: ['#E02135', '#FB7185'],
+    orange: ['#FF6700'], yellow: ['#FF9800', '#FDBA74'], lemon: ['#FACC15'],
+    green: ['#009957', '#A3E635', '#4ADE80'], cyan: ['#00A592', '#2DD4BF'],
+    blue: ['#0E74E0', '#76A9FA', '#38BDF8'], violet: ['#804EE0', '#A78BFA', '#818CF8'],
+    magenta: ['#E02A88', '#F472B6'], gray: ['#777777', '#94A3B8'],
+  })) {
+    for (const hex of aliases) nativeColors.set(hex, name);
+  }
+  const legacyShapes = new Map([
+    ['orb', 'blob'], ['diamond', 'square'], ['hexagon', 'hex'],
+    ['drop', 'teardrop'], ['spark', 'sparkle'], ['circle', 'blob'],
+  ]);
+  let token = sessionStorage.getItem(tokenKey);
+  let account;
+  let getSession;
+  let watched;
+  let selectedHandoff;
+  let firstChat;
+  let initialSelection = false;
+  let notifications;
+  function subscribeAccount() {
+    if (notifications) return;
+    const endpoint = url('/api/events');
+    endpoint.searchParams.set('token', token);
+    const cursorKey = 'orca.events.cursor.' + account.user.id;
+    const cursor = sessionStorage.getItem(cursorKey);
+    if (cursor) endpoint.searchParams.set('after', cursor);
+    notifications = new EventSource(endpoint);
+    notifications.onmessage = async event => {
+      const { type } = JSON.parse(event.data);
+      if (event.lastEventId) sessionStorage.setItem(cursorKey, event.lastEventId);
+      if (type === 'chats' || type === 'hello') {
+        try {
+          acknowledgeVisible(watched);
+          const updated = await roster();
+          publish('agents', { agents: updated, activeAgentId: watched?.agentId ?? null });
+        } catch (error) { console.info('[orca] unread:', error.message); }
+      }
+      if (type === 'activity' && watched) {
+        const { agentId } = watched;
+        try {
+          const automations = await getAgentAutomations({ id: agentId });
+          if (watched?.agentId === agentId) publish('agents-automation', { agentId, automations });
+        } catch (error) { console.info('[orca] automations:', error.message); }
+      }
+      if (type === 'activity' || type === 'device') document.dispatchEvent(new Event('orca-' + type));
+    };
+  }
+
+  function url(path) {
+    if (!path.startsWith('/api/')) throw new Error('Invalid Orca API path');
+    return new URL(path, service);
+  }
+
+  async function request(path, method = 'GET', body) {
+    const headers = new Headers();
+    if (token) headers.set('Authorization', 'Bearer ' + token);
+    if (body != null && !(body instanceof FormData)) headers.set('Content-Type', 'application/json');
+    return fetch(url(path), { method, headers, signal: AbortSignal.timeout(25000),
+      body: body instanceof FormData ? body : JSON.stringify(body) });
+  }
+
+  function session() {
+    return getSession ??= (async () => {
+      let response = token && await request('/api/me');
+      if (!response || response.status === 401) {
+        response = await request('/api/auth/demo', 'POST');
+        if (!response.ok) throw new Error('Orca account is unavailable');
+        const login = await response.json();
+        token = login.token;
+        sessionStorage.setItem(tokenKey, token);
+        try { localStorage.setItem('orca.cached.token', token); } catch {}
+        response = await request('/api/me');
+      }
+      if (!response.ok) throw new Error('Orca account is unavailable');
+      account = await response.json();
+      subscribeAccount();
+      return account;
+    })().catch(error => { getSession = undefined; throw error; });
+  }
+
+  // 读请求带重试：原版对转录/侧栏/画布 store 这类读取都有 3~7 次退避重试，
+  // 只有写操作才不重试（写靠幂等键）。这里复现同一条原则。
+  const NETWORK_RETRY = (method) => (method ?? 'GET') === 'GET';
+  async function withRetry(fn, attempts = 3, initialMs = 400) {
+    let wait = initialMs;
+    let last;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        return await fn();
+      } catch (error) {
+        last = error;
+        if (i === attempts - 1) break;
+        await new Promise(resolve => setTimeout(resolve, wait));
+        wait = Math.min(wait * 2, 2500);
+      }
+    }
+    throw last;
+  }
+
+  async function json(path, method, body) {
+    await session();
+    const call = async () => {
+      const response = await request(path, method, body);
+      if (!response.ok) throw new Error(`Orca ${method ?? 'GET'} failed (${response.status})`);
+      return response.json();
+    };
+    return NETWORK_RETRY(method) ? withRetry(call, 3, 400) : call();
+  }
+
+  const chatPath = id => '/api/chats/' + encodeURIComponent(id);
+  function choice(value) {
+    return typeof value === 'string' ? value : value?.name ?? value?.kind;
+  }
+
+  function profile(args) {
+    const shape = choice(args.avatarShape ?? args.look?.shape);
+    const color = choice(args.avatarColor ?? args.look?.color);
+    return {
+      ...(args.name && { name: args.name }),
+      ...(shape && { shape: legacyShapes.get(shape) ?? shape }),
+      ...(color && { color: colors[color] ?? color }),
+      ...(typeof args.description === 'string' && { instructions: args.description, specialty: args.description.slice(0, 180) }),
+    };
+  }
+
+  function toAgent(id, name, chat, bot) {
+    const avatarColor = nativeColors.get(bot?.color?.toUpperCase()) ?? 'blue';
+    const shape = bot?.shape ?? 'blob';
+    const avatarShape = legacyShapes.get(shape) ?? shape;
+    agents.set(id, { chat, bot });
+    if (chat?.proactive_unread && chat?.activity !== 'running' && watched?.chatId !== chat?.id) sleepingAgents.add(id); else if (!chat?.proactive_unread) sleepingAgents.delete(id);
+    queueMicrotask(syncSidebarSleeping);
+    // 字段集合对齐原版 roster 行（35 个，见 SAMPLE_roster_and_journal.json）。
+    // 我们没有服务端存储概念，path/voiceId 等按原版语义给默认值。
+    const rawPreview = typeof chat?.preview === 'string' ? chat.preview : '';
+    const lastText = /^PASS$/i.test(rawPreview.trim()) ? '' : rawPreview;
+    const updatedAtMs = (chat?.updated_at ?? Date.now() / 1000) * 1000;
+    const createdAtMs = (chat?.created_at ?? Date.now() / 1000) * 1000;
+    return { id, agentId: id, name, title: bot?.title ?? '', description: bot?.instructions ?? '',
+      avatarShape, avatarColor, avatarPhoto: null, avatarVersion: null,
+      harness: 'temporal', role: null, origin: 'user', visibility: 'owner', isGroup: chat?.is_group === true,
+      memberIds: Array.isArray(chat?.member_ids) ? chat.member_ids : [], viewerIsOwner: true, hasUnread: chat?.proactive_unread === true,
+      path: `/home/box/sand-data/agents/${id}/store.db`,
+      ...(lastText ? { lastEntry: { kind: 'text', text: lastText,
+        sessionPreview: { kind: 'message_text', text: lastText } } } : {}),
+      unreadCount: chat?.proactive_unread ? 1 : 0, unreadThreadCount: 0,
+      awaitingUserResponse: null,
+      ...(watched?.agentId === id ? watched.live : {}),
+      notificationsEnabled: false, notifyOnUpdatesEnabled: true, notifyOnlyMe: false,
+      isHiddenFromSidebar: false, isRemovedFromSidebar: false,
+      voiceId: null, voiceSpeed: 1, voiceLanguage: 'auto',
+      lastActivityAt: chat?.updated_at ? updatedAtMs : 0, localActivityAt: updatedAtMs,
+      lastViewedAt: (watched?.chatId === chat?.id ? watched?.viewBoundary : null) ??
+        (chat?.proactive_unread ? (chat.unread_since || chat.updated_at) * 1000 - 1 : updatedAtMs),
+      createdAtMs, updatedAtMs };
+  }
+
+  async function roster() {
+    const [{ bots }, { chats }] = await Promise.all([json('/api/bots'), json('/api/chats')]);
+    const included = new Set(chats.map(chat => chat.bot_id));
+    const named = chats.filter(chat => !retiredTitles.test(chat.title) &&
+      (chat.preview || bots.some(bot => bot.id === chat.bot_id && bot.name === chat.title)));
+    named.sort((a, b) =>
+      Number(b.bot_id?.startsWith('bot_guide_')) - Number(a.bot_id?.startsWith('bot_guide_')) ||
+      Number(b.proactive_unread) - Number(a.proactive_unread));
+    const visible = named;
+    firstChat = visible.find(chat => chat.preview && !chat.bot_id?.startsWith('bot_guide_') && !chat.preview.startsWith('You: ')) ??
+      visible.find(chat => chat.preview);
+    const rows = [
+      ...visible.map(chat => toAgent(chat.id, chat.title, chat, bots.find(bot => bot.id === chat.bot_id))),
+      ...bots.filter(bot => !included.has(bot.id) && !retiredTitles.test(bot.name))
+        .map(bot => toAgent(bot.id, bot.name, null, bot)),
+    ];
+    if (new URLSearchParams(location.search).has('debug')) window.__orcaRoster = rows;
+    return rows;
+  }
+
+  const presentWorkspace = new MutationObserver(() => {
+    if (initialSelection || !firstChat) return;
+    const title = document.querySelector('button[aria-label="查看对话详情"]');
+    if (!title) {
+      const row = [...document.querySelectorAll('button[aria-label]')].find(button =>
+        button.getAttribute('aria-label') === firstChat.title);
+      row?.click();
+      return;
+    }
+    initialSelection = true;
+    presentWorkspace.disconnect();
+  });
+  presentWorkspace.observe(document.documentElement, { childList: true, subtree: true });
+
+  function cardWidget(card) {
+    return {
+      prompt: card.title || '需要你确认',
+      options: (card.actions ?? []).map(action => ({ label: action.label, value: action.id })),
+      multiSelect: false,
+      allowCustom: false,
+      helpText: (card.fields ?? []).map(field => `${field.label}：${field.value}`).join('\n').slice(0, 1200),
+      card,
+    };
+  }
+
+  if (typeof window !== 'undefined') {
+    window.__orcaDebug = {
+      pending: () => [...pendingRequests.entries()].map(([id, item]) => ({
+        id, chatId: item.chatId, type: item.request?.type,
+        options: (item.request?.data?.options ?? []).map(o => o?.label),
+        multi: item.request?.data?.multi_select === true,
+      })),
+
+      respond: (entryId, value) => {
+        const pending = pendingRequests.get(entryId);
+        const agentId = [...agents.entries()].find(([, entry]) => entry?.chat?.id === pending?.chatId)?.[0];
+        return rpc.respondToWidget({ agentId, entryId, value });
+      },
+    };
+  }
+
+  function requestEntry(request, chatId) {
+    const { id, type, data, sensitive } = request;
+    if (!['Approval', 'AskUser', 'Takeover', 'AskForm'].includes(type)) return;
+    if (sensitive && type !== 'AskForm') return;
+    const body = data ?? {};
+    if (new URLSearchParams(location.search).has('debug'))
+      console.info('[orca] request', type, JSON.stringify({ keys: Object.keys(body), kind: body.kind }));
+    if (type === 'AskForm') {
+      pendingRequests.set(id, { request, chatId, remember: false, card: null });
+      return { kind: 'send-message', id, timestampMs: (request.created_at || Date.now() / 1000) * 1000,
+        requestId: id, message: { type: 'user-form', formRequest: {
+          secureValues: true, title: body.title || '需要填写', instruction: body.instruction || '',
+          reason: '', domains: [],
+          fields: (body.fields ?? []).map(field => ({ id: field.id, label: field.label,
+            type: field.type || 'text', required: field.required !== false, secret: field.secret === true,
+            ...(field.default_value != null && field.default_value !== '' && { defaultValue: field.default_value }) })),
+        } } };
+    }
+    const card = request.card ?? (body.card && typeof body.card === 'object' ? body.card : null);
+    const command = body.detail?.['执行命令'];
+    // Mac 本机文件访问走原版的 local-tool-permission（载荷见 SAMPLE_approval_cards.json）。
+    const reqKind = body.kind || body.detail?.kind || body.resource?.kind || '';
+    if (type === 'Approval' && (reqKind === 'mac_file' || body.machine_id || body.machineId)) {
+      pendingRequests.set(id, { request, chatId, remember: false, card: null });
+      const target = body.resource?.path || body.detail?.['文件'] || body.detail?.['路径'] || body.detail?.['执行命令'] || '';
+      return { kind: 'send-message', id, timestampMs: (request.created_at || Date.now() / 1000) * 1000,
+        requestId: id, message: { type: 'local-tool-permission', ask: {
+          requestId: id, action: reqKind === 'mac_file' ? 'read-file' : 'run-command',
+          target: String(target), machineId: body.machine_id || body.machineId || 'local-mac',
+          status: 'pending',
+        } } };
+    }
+    // 有 shell 命令的审批，按原版用 auto-review-approval 渲染（载荷见 SAMPLE_approval_cards.json）。
+    // 渲染层的允/拒按钮会走 ResolveGrokBotAutoReviewApproval，preload 已接到 respondToRequest。
+    if (type === 'Approval' && !card && typeof command === 'string' && command.trim()) {
+      pendingRequests.set(id, { request, chatId, remember: false, card: null });
+      const firstLine = command.split('\n').find(line => line.trim()) ?? command;
+      return { kind: 'send-message', id, timestampMs: (request.created_at || Date.now() / 1000) * 1000,
+        requestId: id, message: { type: 'auto-review-approval', approval: {
+          requestId: id, surface: 'box_shell',
+          summary: body.title || body.question || '需要批准一条命令',
+          summaryCopy: { kind: 'shell', params: { surface: 'box_shell', description: firstLine.trim().slice(0, 160) } },
+          reason: body.detail?.['原因'] || body.reason || '',
+          cautionNote: 'security_settings', status: 'pending', command,
+        } } };
+    }
+    const remember = !card && type === 'Approval' && body.detail?.remember_allowed === true && typeof command === 'string';
+    const options = card ? (request.widget?.options ?? cardWidget(card).options) : type === 'Approval' ? [
+      { label: '拒绝', value: 'deny' }, { label: '仅本次允许', value: 'once' },
+      ...(remember ? [{ label: '始终允许此命令', value: 'always' }] : []),
+    ] : type === 'Takeover' ? [
+      { label: '已完成接管', value: 'done' }, { label: '取消', value: 'cancel' },
+    ] : body.options ?? [];
+    pendingRequests.set(id, { request, chatId, remember, card });
+    let widget = request.widget ?? (card ? cardWidget(card) : null);
+    if (type === 'Takeover' && body.target === 'browser') {
+      const host = URL.parse(body.url)?.hostname;
+      widget = { ...widget, prompt: host || '工作电脑', helpText: body.reason,
+        options: [{label:'打开工作电脑',value:'open'}, {label:'取消接管',value:'cancel'}] };
+    }
+    return { kind: 'send-message', id, timestampMs: (request.created_at || Date.now() / 1000) * 1000,
+      requestId: id, message: { type: 'widget', widget: widget ? { ...widget, card: card ?? widget.card } : {
+        prompt: body.question || body.title || '需要你确认', options,
+        ...(typeof command === 'string' && { helpText: command }),
+        multiSelect: body.multi_select === true, allowCustom: type === 'AskUser' && body.allow_other === true,
+      } } };
+  }
+
+  function fileEntry(file, timestampMs) {
+    const path = filePath(file);
+    fileNames.set(path, file.name);
+    // 原版 attachment 的载荷是 {url, file_name, source_path, alt}（见 SAMPLE_transcript_schema.json）
+    return { kind: 'send-message', id: 'file-' + file.id, timestampMs,
+      message: { type: 'attachment', url: path, file_name: file.name,
+        source_path: path, alt: file.name } };
+  }
+
+  function transcript(snapshot, artifacts) {
+    const entries = [];
+    const seen = new Set();
+    const attach = (file, time) => {
+      if (!file?.id || !file.name || seen.has(file.id)) return;
+      seen.add(file.id);
+      entries.push(fileEntry(file, time));
+    };
+    for (const message of snapshot.messages ?? []) {
+      if (message.superseded) continue;
+      const timestampMs = (message.created_at ?? Date.now() / 1000) * 1000;
+      if (message.kind === 'openmuse.choice' && message.data?.answers?.length) {
+        const {question, options, answers, multi} = message.data;
+        entries.push({kind: 'send-message', id: message.id, timestampMs,
+          respondedValue: multi ? JSON.stringify(answers) : answers[0],
+          message: {type: 'widget', widget: {prompt: question, multiSelect: multi,
+            options: options.map(label => ({label, value: label}))}}});
+        continue;
+      }
+      if (message.kind === 'openmuse.email_draft' && message.data?.draft) {
+        const data = message.data;
+        const status = data.status && data.status !== 'editable' ? data.status : undefined;
+        entries.push({ kind: 'send-message', id: message.id, timestampMs,
+          message: { type: 'email-draft', draft: data.draft, groupId: data.groupId },
+          draftRoute: data.route, draftRouteVerified: data.verified,
+          ...(status && { draftSendState: status }),
+          ...(data.result && { draftSendResult: data.result }) });
+        continue;
+      }
+      if (message.kind === 'openmuse.richcard' && message.data?.content && message.data?.cards) {
+        entries.push({ kind: 'send-message', id: message.id, timestampMs,
+          message: { type: 'text', content: message.data.content, cards: message.data.cards } });
+        continue;
+      }
+      if (message.text && ['user', 'assistant'].includes(message.role)) {
+        if (message.role === 'assistant' && message.status === 'completed' && !message.error) {
+          entries.push({ kind: 'send-message', id: message.id, timestampMs,
+            message: { type: 'text', content: message.text },
+            ...(message.proactive && message.author && { author: { kind: 'agent', id: 'peer:' + message.author, name: message.author } }) });
+        } else {
+          const clientNonce = noncesByMessage.get(message.id);
+          entries.push({ kind: 'message', id: message.id, role: message.role, content: message.text, timestampMs,
+            ...(message.role === 'assistant' && message.status === 'in_progress' && { streaming: true }),
+            ...(clientNonce && { clientNonce }) });
+        }
+      }
+      if (message.kind === 'openmuse.file') attach(message.data, timestampMs);
+      for (const file of message.files ?? []) attach(file, timestampMs);
+      for (const image of message.images ?? []) attach({ id: image.id, name: '图片.' + (image.mime?.split('/')[1] ?? 'png') }, timestampMs);
+    }
+    for (const file of artifacts) attach(file, (file.created_at ?? Date.now() / 1000) * 1000);
+    for (const request of snapshot.requests ?? []) {
+      const entry = requestEntry(request, snapshot.chatId ?? snapshot.chat?.id);
+      if (entry) entries.push(entry);
+    }
+    entries.sort((a, b) => a.timestampMs - b.timestampMs);
+    return { entries: entries.map((entry, index) => ({ ...entry, seq: index + 1 })), nextBeforeSeq: null };
+  }
+
+  async function openStream(id) {
+    await session();
+    const endpoint = url(chatPath(id) + '/stream');
+    endpoint.searchParams.set('token', token);
+    return new EventSource(endpoint);
+  }
+
+  async function readTranscript(id, artifacts) {
+    if (!id) return { entries: [], nextBeforeSeq: null };
+    if (watched?.chatId === id) return watched.initial;
+    const source = await openStream(id);
+    return new Promise((resolve, reject) => {
+      source.onmessage = event => {
+        const data = JSON.parse(event.data);
+        if (data.type === 'snapshot') {
+          source.close();
+          resolve(transcript(data, artifacts));
+        }
+      };
+      source.onerror = () => { source.close(); reject(new Error('Orca conversation stream disconnected')); };
+    });
+  }
+
+  function publish(family, payload) {
+    for (const listener of push) listener({ kind: 'event', family, payload });
+  }
+
+  async function computerStatus({ id, agentId = id }) {
+    const chat = agents.get(agentId)?.chat;
+    const status = chat ? await json('/api/control/status/' + encodeURIComponent(chat.id)) : { available: false, browser: 'unavailable' };
+    const screen = new URL('/orca-screen', location.origin);
+    screen.searchParams.set('agent', agentId);
+    return { agentId, state: status.available ? 'running' : 'absent', browserState: status.browser,
+      vncUrl: status.available ? screen.href : null };
+  }
+
+  function isSilentPass(entry) {
+    // 群聊里成员选择不说话时会只回 PASS；原版是不显示这条，我们同样过滤掉。
+    const message = entry?.message ?? entry;
+    if (!message || message.role !== 'assistant') return false;
+    const text = typeof message.text === 'string' ? message.text
+      : Array.isArray(message.content) ? message.content.map(part => part?.text || '').join('')
+      : '';
+    return text.replace(/[\s.。!！]/g, '').toUpperCase() === 'PASS';
+  }
+
+  function publishTranscript(current) {
+    const state = currentTranscript(current);
+    publish('transcript', { type: 'snapshot', activeAgentId: current.agentId, entries: state.entries });
+  }
+
+  function currentTranscript(current) {
+    const messages = [...current.messages.values()].filter(message => !isSilentPass({ message }));
+    if (current.notice) messages.push(current.notice);
+    return transcript({ chatId: current.chatId, messages,
+      requests: [...current.requests.values()] }, current.artifacts);
+  }
+
+  function short(text, limit = 60) {
+    const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+    return clean.length > limit ? clean.slice(0, limit) + '…' : clean;
+  }
+
+  function mapActivity(phase, tool, args = {}) {
+    if (!tool) {
+      if (phase === 'thinking') {
+        return { verb: 'thinking', textKind: 'thinking', text: '正在仔细思考', icon: { kind: 'glyph', name: 'thinking-medium' } };
+      }
+      return undefined;
+    }
+    const call = (args && typeof args === 'object') ? args : {};
+    const preview = typeof args === 'string' ? args : (call.preview ?? '');
+    // 官方 textKind → 中文（来自 chunk-shared i18n，见 TEXTKIND_TABLE.md）
+    const OFFICIAL_STATUS = {
+      searching_web: '正在四处查找', searching_hotels: '正在搜索酒店', searching_flights: '正在搜索航班',
+      searching_cars: '正在搜索车辆', checking_fare: '正在核对票价', checking_tables: '正在查看空位',
+      booking_table: '正在预订座位', reading_web: '正在阅读资料', reading_file: '正在读取文件',
+      drafting_file: '正在记下来', running_commands: '正在运行几条命令', on_its_computer: '正在四处点击',
+      on_your_computer: '正在你的电脑上工作', waiting_for_you: '需要你的输入', waiting_on_command: '正在等待结果',
+      messaging: '正在发送消息', browsing_web: '正在逐页浏览', coding: '正在写代码', thinking: '正在仔细思考', working: '正在工作',
+    };
+    // 头像动作 → 官方 textKind（对齐原版 12 个 avatar 动作；缺的 6 个在这里补齐映射）
+    const AVATAR_ACTION = {
+      arriving: 'thinking', working: 'working',
+      creating: 'drafting_file', needs_you: 'waiting_for_you', listening: 'waiting_for_you',
+      drowsy: 'working', celebrating: 'working', turn_failed: 'working',
+    };
+    const byAvatarAction = (name) => {
+      const kind = AVATAR_ACTION[String(name || '').toLowerCase()];
+      return kind ? official(kind, 'avatar-action') : undefined;
+    };
+    const official = (kind, fallbackVerb) => (OFFICIAL_STATUS[kind]
+      ? { verb: fallbackVerb, textKind: kind, text: OFFICIAL_STATUS[kind], icon: { kind: 'glyph', name: 'wrench' }, _tool: tool }
+      : undefined);
+    if (call && typeof call === 'object' && call.avatarAction) {
+      const mapped = byAvatarAction(call.avatarAction);
+      if (mapped) return { ...mapped, avatarAction: call.avatarAction };
+    }
+    if (tool === 'draft_email' || tool === 'revise_email') {
+      return { verb: 'working', textKind: null, _tool: tool,
+        text: tool === 'revise_email' ? '正在修改草稿' : '正在起草邮件',
+        icon: { kind: 'glyph', name: 'wrench' } };
+    }
+    if (tool && tool.startsWith('computer_')) return official('on_its_computer', 'on-its-computer') ?? undefined;
+    if (tool && tool.startsWith('browser_')) return official('on_your_computer', 'on-your-computer') ?? undefined;
+    if (tool === 'shell' || tool === 'terminal' || tool === 'run_terminal_cmd') return official('running_commands', 'running-commands') ?? undefined;
+    if (tool === 'read_file' || tool === 'read_mac_file') return official('reading_file', 'reading') ?? undefined;
+    if (tool === 'write_file' || tool === 'edit_file') return official('drafting_file', 'writing') ?? undefined;
+    if (tool === 'ask_user' || tool === 'ask_secure') return official('waiting_for_you', 'waiting') ?? undefined;
+    if (tool === 'web_search' || tool === 'search_places' || tool === 'map_route' || tool === 'bilibili' || tool === 'weather_report' || tool === 'search_trains' || tool === 'train_price_live') return official('searching_web', 'searching') ?? undefined;
+    if (tool === 'search_hotels') return official('searching_hotels', 'searching') ?? undefined;
+    if (tool === 'search_flights' || tool === 'show_flights') return official('searching_flights', 'searching') ?? undefined;
+    if (tool === 'web_fetch' || tool === 'watch_page' || tool === 'fetch_webpage') return official('reading_web', 'browsing') ?? undefined;
+    if (tool === 'set_status') {
+      // 对齐原版 SetStatus：detail 就是整句状态，走 status 这个 textKind 特例。
+      const statusText = (call.text || preview || '').trim();
+      if (statusText) return { verb: 'working', textKind: 'status', text: statusText,
+        icon: { kind: 'glyph', name: 'wrench' }, _tool: tool };
+    }
+    if (tool === 'search_hotels') {
+      const place = call.area || call.city || preview;
+      return { verb: 'searching', textKind: place ? null : 'searching_hotels', text: place ? `正在查 ${short(place, 12)} 的酒店` : '正在搜酒店', icon: { kind: 'glyph', name: 'magnifying-glass' }, _tool: tool };
+    }
+    if (tool === 'show_flights' || tool === 'flight_search') {
+      const route = call.route || call.destination || preview;
+      return { verb: 'searching', textKind: route ? 'searching_flights_route' : 'searching_flights', ...(route ? { textParams: { route: short(route, 14) } } : {}), text: route ? `正在搜索${short(route, 14)}` : '正在查航班', icon: { kind: 'glyph', name: 'magnifying-glass' }, _tool: tool };
+    }
+    if (tool === 'search_places') {
+      const place = call.query || preview;
+      return { verb: 'searching', textKind: null, text: place ? `正在查 ${short(place, 14)} 的地点` : '正在查地点', icon: { kind: 'glyph', name: 'magnifying-glass' }, _tool: tool };
+    }
+    if (tool === 'map_route') {
+      const from = call.from || call.origin || '';
+      const to = call.to || call.destination || '';
+      const route = from && to ? `${short(from, 8)}→${short(to, 8)}` : preview;
+      return { verb: 'searching', textKind: null, text: route ? `正在规划 ${route} 的路线` : '正在规划路线', icon: { kind: 'glyph', name: 'map' }, _tool: tool };
+    }
+    if (tool === 'search_trains' || tool === 'train_price_live') {
+      const from = call.from_station || call.from || '';
+      const to = call.to_station || call.to || '';
+      const route = from && to ? `${short(from, 6)}→${short(to, 6)}` : preview;
+      return { verb: 'searching', textKind: null, text: route ? `正在查 ${route} 的车次` : '正在查车次', icon: { kind: 'glyph', name: 'magnifying-glass' }, _tool: tool };
+    }
+    if (tool === 'bilibili') {
+      const action = call.action || 'hot';
+      const keyword = call.keyword || '';
+      const text = action === 'hot' ? '正在看 B 站热榜' : `正在搜 B 站「${short(keyword, 12)}」`;
+      return { verb: 'searching', textKind: null, text, icon: { kind: 'glyph', name: 'magnifying-glass' }, _tool: tool };
+    }
+    if (tool === 'manage_routine') {
+      return { verb: 'working', textKind: null, text: '正在更新例行任务', icon: { kind: 'glyph', name: 'wrench' }, _tool: tool };
+    }
+    if (tool === 'weather_report' || tool === 'show_weather') {
+      const city = call.city || preview;
+      return { verb: 'searching', textKind: city ? null : 'searching_web', text: `正在查 ${short(city || '天气', 10)} 的天气`, icon: { kind: 'glyph', name: 'magnifying-glass' }, _tool: tool };
+    }
+    if (tool === 'web_search') {
+      const q = call.query || preview;
+      const text = q ? `正在搜索「${short(q, 16)}」` : '正在搜索网页';
+      return { verb: 'searching', textKind: null, text, icon: { kind: 'glyph', name: 'magnifying-glass' }, _tool: tool };
+    }
+    if (tool === 'web_fetch' || tool === 'watch_page') {
+      const targetUrl = call.url || preview;
+      let host = '';
+      try { host = new URL(targetUrl).host.replace(/^www\./, ''); } catch { /* not a url */ }
+      const label = host || preview;
+      return { verb: 'browsing', textKind: label ? null : 'reading_web', text: label ? `正在阅读 ${short(label, 18)}` : '正在浏览网页', icon: { kind: 'glyph', name: 'globe' }, _tool: tool };
+    }
+    if (tool === 'browser_takeover' || tool === 'ask_user') {
+      return { verb: 'waiting', textKind: 'waiting_for_you', text: '需要你的输入', icon: { kind: 'glyph', name: 'hourglass' }, _tool: tool };
+    }
+    if (tool.startsWith('browser_')) {
+      const targetUrl = call.url || preview;
+      let host = '';
+      try { host = new URL(targetUrl).host.replace(/^www\./, ''); } catch { /* not a url */ }
+      const label = host || preview;
+      return { verb: 'on-its-computer', textKind: label ? null : 'on_its_computer', text: label ? `正在浏览 ${short(label, 18)}` : '正在四处点击', icon: { kind: 'glyph', name: 'device-desktop' }, _tool: tool };
+    }
+    if (tool === 'read_mac_file') {
+      const target = call.path || preview;
+      const name = target ? String(target).split('/').filter(Boolean).pop() : '';
+      return { verb: 'reading', textKind: null, text: name ? `正在查看 ${short(name, 18)}` : '正在查看你的 Mac 文件', icon: { kind: 'glyph', name: 'book-open' }, _tool: tool };
+    }
+    if (tool === 'search_work_log' || tool === 'recall_past') {
+      const q = call.query || preview;
+      return { verb: 'reading', textKind: null, text: q ? `正在找聊过「${short(q, 14)}」的对话` : '正在检索过往记录', icon: { kind: 'glyph', name: 'book-open' }, _tool: tool };
+    }
+    if (tool === 'show_card') {
+      return { verb: 'writing', textKind: null, text: '正在整理结果卡片', icon: { kind: 'glyph', name: 'pencil' }, _tool: tool };
+    }
+    if (['read_file', 'list_dir', 'grep', 'glob', 'find_saved_artifacts', 'load_saved_artifact', 'memory_search', 'memory_read', 'list_memories'].includes(tool)) {
+      const target = call.path || call.query || preview;
+      const name = target ? String(target).split('/').filter(Boolean).pop() : '';
+      return { verb: 'reading', textKind: name ? null : 'reading_file', text: name ? `正在查看 ${short(name, 18)}` : '正在查看资料', icon: { kind: 'glyph', name: 'book-open' }, _tool: tool };
+    }
+    if (tool === 'learn_skill' || tool === 'load_workflow_skill') {
+      const saving = tool === 'learn_skill';
+      return { verb: saving ? 'writing' : 'reading', textKind: null,
+        text: saving ? '正在记下' + (call.name ? '「' + short(call.name, 18) + '」' : '这套方法') : '正在回顾你教过的方法',
+        icon: { kind: 'glyph', name: saving ? 'pencil' : 'book-open' }, _tool: tool };
+    }
+    if (tool === 'edit_saved_page') return { verb: 'writing', textKind: null, text: call.publish_draft ? '正在交付新版本' : call.edits?.length ? '正在修改并检查作品' : '正在查看选中的版本', icon: { kind: 'glyph', name: 'pencil' }, _tool: tool };
+    if (tool === 'inspect_csv' || tool === 'publish_data_app') {
+      const reading = tool === 'inspect_csv';
+      const name = String(reading ? call.source || '' : call.path || '').split(/[?#]/)[0].split('/').pop();
+      const action = reading ? '正在核对数据' : '正在制作并预览互动作品';
+      return { verb: reading ? 'reading' : 'writing', textKind: null,
+        text: name ? action + ' · ' + short(name, 22) : action,
+        icon: { kind: 'glyph', name: reading ? 'book-open' : 'pencil' }, _tool: tool };
+    }
+    if (['write_file', 'edit_file', 'save_document', 'save_csv', 'share_file'].includes(tool)) {
+      const target = call.path || call.filename || preview;
+      const name = target ? String(target).split('/').filter(Boolean).pop() : '';
+      return { verb: 'writing', textKind: name ? null : 'drafting_file', text: name ? `正在整理 ${short(name, 18)}` : '正在整理文档', icon: { kind: 'glyph', name: 'pencil' }, _tool: tool };
+    }
+    if (['run_command', 'bash'].includes(tool)) {
+      const cmd = call.command || preview;
+      return { verb: 'running-commands', textKind: cmd ? null : 'running_commands', text: cmd ? `正在运行 ${short(cmd, 18)}` : '正在运行命令', icon: { kind: 'glyph', name: 'terminal' }, _tool: tool };
+    }
+    if (['agent', 'delegate_to_bot', 'message_agent', 'report_to_coordinator'].includes(tool)) {
+      const name = call.targetAgentName || call.bot_name || '';
+      const goal = String(call.prompt || call.task || preview || '').split('\n').filter(Boolean)[0];
+      if (name) {
+        return { verb: 'sending', textKind: 'messaging_named', textParams: { name: short(name, 14) }, text: `正在询问${short(name, 14)}`, icon: { kind: 'glyph', name: 'person-chat-bubble' }, _tool: tool };
+      }
+      return { verb: 'sending', textKind: goal ? null : 'messaging_assistant', text: goal ? `正在安排 ${short(goal, 16)}` : '正在询问另一个机器人', icon: { kind: 'glyph', name: 'person-chat-bubble' }, _tool: tool };
+    }
+    return { verb: 'working', textKind: null, text: preview ? `正在处理 ${short(preview, 16)}` : '正在处理', icon: { kind: 'glyph', name: 'wrench' }, _tool: tool };
+  }
+
+  // 原版侧栏 Bot 行的小字就是「助手最近一句话」：值机/思考期间实时滚动，
+  // 不是固定的 Bot 简介。这里在流式消息到达时同步更新行副标题。
+  function updateRowPreview(agentId, text) {
+    const line = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (!agentId || !line || /^PASS$/i.test(line)) return;
+    const entry = agents.get(agentId);
+    if (entry?.chat) entry.chat.preview = line;
+    const row = document.querySelector(`[data-agent-id="${agentId}"]`);
+    if (!row) return;
+    row.setAttribute('aria-description', line);
+    const leaves = [...row.querySelectorAll('span')].filter(node => node.children.length === 0 && node.textContent.trim());
+    const target = leaves[leaves.length - 1];
+    if (target && target.textContent.trim() !== line) target.textContent = line;
+  }
+
+  // 实时状态条：原版在 Bot 名字下方显示「正在四处点击 · 3 分钟」。
+  // 渲染层自带的活动组件在我们的桥接数据下不显示，这里做一条等价的状态条。
+  function trackWorker(current, message) {
+    if (message.kind === 'agent.result') current.workers.delete(message.data?.id);
+    if (message.job_id || (message.role === 'tool' && message.tool === 'delegate_to_bot' && !message.error)) {
+      if (message.job_id) current.workers.delete(message.job_id);
+      // Read the durable assignment, including late arrivals after parent settlement.
+      clearTimeout(current.peerTimer);
+      current.peerTimer = setTimeout(() => reconcileActivity(current), 120);
+    }
+    if (message.role !== 'tool' || message.tool !== 'agent' || !message.output) return;
+    let result;
+    try { result = JSON.parse(message.output); } catch { return; }
+    if (result?.id && result.status === 'running') {
+      current.workers.set(result.id, result.agent === 'workspace_worker'
+        ? '正在工作电脑上处理任务' : '正在等待助手返回结果');
+    }
+  }
+
+  function workerActivity(current) {
+    const text = current.workers.values().next().value;
+    return text && mapActivity('working', 'set_status', { text });
+  }
+
+  function resyncStream(current) {
+    // 流断了或回合结束后没收到终态快照时，重开一次流拿最新 snapshot，
+    // 否则会出现「后端已回复、界面没显示」。
+    if (!current || watched !== current) return;
+    const now = Date.now();
+    if (current.lastResync && now - current.lastResync < 4000) return;
+    current.lastResync = now;
+    const { agentId, chatId } = current;
+    try { current.source?.close(); } catch {}
+    watched = null;
+    setTimeout(() => { if (!watched) watch(agentId, chatId).catch(() => {}); }, 400);
+  }
+
+  function setActivity(current, phase, activity) {
+    if (new URLSearchParams(location.search).has('debug')) console.info('[orca] setActivity', current.phase, '->', phase, (activity && activity.text) || '');
+    const wasRunning = ['thinking', 'working', 'streaming'].includes(current.phase);
+    if (wasRunning && phase === 'idle') setTimeout(() => resyncStream(current), 1200);
+    if (phase === 'working') current.lastDetail = activity;
+    else if (phase === 'thinking' && current.lastDetail) {
+      phase = 'working';
+      activity = current.lastDetail;
+    } else if (phase !== 'thinking') current.lastDetail = null;
+    if (current.phase === phase && current.activity?._tool === activity?._tool &&
+        current.activity?.textKind === activity?.textKind &&
+        current.activity?.text === activity?.text) return;
+    current.phase = phase;
+    current.activity = activity;
+    const running = ['thinking', 'working', 'streaming'].includes(phase);
+    const waiting = phase === 'waiting';
+    clearTimeout(current.statusTimer);
+    if (running || waiting) scheduleStatus(current);
+    const request = current.requests.values().next().value;
+    const outcome = { completed: 'success', error: 'error', rejected: 'error',
+      cancelled: 'cancelled', stopped: 'cancelled' }[phase];
+    if (running || waiting || watched?.agentId === current.agentId) sleepingAgents.delete(current.agentId);
+    else if (outcome === 'success') sleepingAgents.add(current.agentId);
+    syncSidebarSleeping();
+    const { _tool, ...view } = activity ?? {};
+    const currentActivity = activity ? {
+      ...view, kind: _tool ? 'tool' : 'thinking',
+      tool: _tool ? 'SetStatus' : undefined,
+      detail: view.text, target: null, callId: view.callId ?? null,
+    } : undefined;
+    if (!current.activityStartedAt || current.activity !== current.lastPublishedActivity) {
+      current.activityStartedAt = Date.now();
+      current.lastPublishedActivity = current.activity;
+    }
+    current.live = {
+      startedAtMs: current.activityStartedAt,
+      isRunning: running || waiting,
+      isRunningTurn: running,
+      isComposingMessage: phase === 'streaming',
+      isRetrying: false,
+      currentActivity,
+      awaitingUserResponse: waiting ? { since: Date.now(), reason: request?.data?.title ??
+        request?.data?.question ?? '需要你确认' } : null,
+      lastTurnSettlement: outcome ? { outcome, settledAtMs: Date.now() } : null,
+      restsAtMs: outcome ? Date.now() + 8000 : undefined,
+    };
+    syncSidebarSleeping();
+    publish('agent-activity', { agentId: current.agentId, client: null, live: current.live });
+  }
+
+  function showFailure(current, id, text) {
+    current.notice = { id, role: 'assistant', status: 'completed', text, created_at: Date.now() / 1000 };
+    if (current.ready) publishTranscript(current);
+  }
+
+  function settleActivity(current, data) {
+    if (data.state === 'waiting') {
+      setActivity(current, 'waiting');
+      return;
+    }
+    for (const message of current.messages.values()) {
+      if (message.status === 'in_progress' && (!data.turn_id || message.turn_id === data.turn_id)) {
+        message.status = 'completed';
+      }
+    }
+    if (current.workers.size && ['completed', 'idle'].includes(data.state) && !data.error) {
+      setActivity(current, 'working', workerActivity(current));
+    } else {
+      setActivity(current, data.state ?? 'idle');
+    }
+    if (data.error || ['error', 'rejected'].includes(data.state)) {
+      const exhausted = ['insufficient_balance', 'insufficient_quota'].includes(data.error?.code) ||
+        /insufficient (balance|quota)|余额不足|额度不足/i.test(data.error?.message ?? '');
+      showFailure(current, 'error-' + (data.turn_id ?? current.chatId), exhausted
+        ? '模型额度不足，这条消息已保存。'
+        : data.state === 'rejected' ? '这条请求被安全规则拦截。' : '这轮没能完成，你的消息已保存，可以重试。');
+    } else if (current.ready) {
+      publishTranscript(current);
+    }
+  }
+
+  function scheduleStatus(current) {
+    clearTimeout(current.statusTimer);
+    const delay = current.workers.size ? 3000 : 20000;
+    current.statusTimer = setTimeout(() => reconcileActivity(current), delay);
+  }
+
+  function restoreWork(current, status) {
+    if (Array.isArray(status.workers)) {
+      current.workers.clear();
+      for (const worker of status.workers) {
+        const peer = worker.name || '助手';
+        const progress = { queued: '正在联系' + peer, running: peer + '正在处理', settled: '正在接收' + peer + '的结果' };
+        current.workers.set(worker.id, worker.agent === 'peer' ? progress[worker.activity]
+          : worker.agent === 'workspace_worker' ? '正在工作电脑上处理任务' : '正在等待助手返回结果');
+      }
+    }
+    if (Array.isArray(status.requests)) {
+      const requests = new Map(status.requests.map(item => [item.id, item]));
+      for (const id of current.requests.keys()) if (!requests.has(id)) pendingRequests.delete(id);
+      current.requests = requests;
+    }
+    if (current.requests.size || status.activity === 'waiting') setActivity(current, 'waiting');
+    else if (current.workers.size) setActivity(current, 'working', workerActivity(current));
+    else if (status.activity === 'running') {
+      if (!['thinking', 'working', 'streaming'].includes(current.phase))
+        setActivity(current, 'thinking', mapActivity('thinking'));
+    } else settleActivity(current, status.settlement ?? {state: status.activity});
+  }
+
+  async function reconcileActivity(current) {
+    if (watched !== current) return;
+    const live = current.live, seq = current.eventCount;
+    try {
+      const status = await json(chatPath(current.chatId) + '/status');
+      if (watched !== current || current.live !== live) return;
+      if (seq !== current.eventCount) return scheduleStatus(current);
+      const previous = [...current.requests.keys()].join(',');
+      restoreWork(current, status);
+      if (previous !== [...current.requests.keys()].join(',')) publishTranscript(current);
+      if (['working', 'thinking', 'streaming', 'waiting'].includes(current.phase)) scheduleStatus(current);
+    } catch {
+      if (watched === current && current.live === live) scheduleStatus(current);
+    }
+  }
+
+  const sleepingAgents = new Set();
+
+  // Original silhouettes share a face scale so small marks stay legible.
+  const seaLife = [
+    ['#72d9ee', 'M8 30C3 25 5 16 11 12C17 8 26 9 30 15C34 21 34 25 37 25Q36 18 45 17Q46 24 41 27Q46 30 44 35Q37 36 34 31C27 40 14 38 8 30Z', 18,22],
+    ['#ff957b', 'M8 27C6 16 13 7 24 7S42 16 40 27C48 36 40 42 35 36Q30 45 24 37Q17 45 13 36C6 42 0 34 8 27Z',24,22],
+    ['#b7a3ff', 'M4 26C4 15 12 6 24 6S44 15 44 26Q44 30 38 30V36C38 43 31 43 31 36V31H28V39C28 46 20 46 20 39V31H17V36C17 43 10 43 10 36V30Q4 30 4 26Z',24,20],
+    ['#61dbc1', 'M3 18Q2 13 9 15L16 16Q24 5 32 16L40 15Q47 14 45 20Q40 32 28 34Q27 40 36 40Q38 44 33 44Q24 44 22 34Q8 33 3 18Z',24,23],
+    ['#ffce66', 'M20 7Q24 0 28 7L32 15L41 16Q48 17 43 24L36 30L38 39Q39 46 32 43L24 38L16 43Q9 46 10 39L12 30L5 24Q0 17 7 16L16 15Z',24,24],
+    ['#96bcff','M5 24C5 13 15 9 23 11Q28 4 33 7L32 14Q37 17 37 21L43 17Q47 15 46 21L45 25L46 31Q47 36 42 33L36 29Q32 37 21 37C13 37 5 32 5 24Z',18,23],
+  ];
+  function oceanMark(mark, id, state) {
+    if (!mark || !id) return;
+    const bot = agents.get(id)?.bot;
+    if (bot?.shape && bot.shape !== 'orb') { delete mark.dataset.seaState; return; }
+    const key = [...id].reduce((h,c) => (Math.imul(h,31)+c.charCodeAt(0))>>>0, 0);
+    const [shade, path, x, y] = seaLife[bot?.id?.startsWith('bot_guide_') ? 0 : key % seaLife.length];
+    const color = bot?.color && bot.color.toUpperCase() !== '#76A9FA' ? bot.color : shade;
+    const signature = path + color;
+    if (mark.dataset.seaKey !== signature) {
+      mark.dataset.seaKey = signature;
+      mark.style.setProperty('--sea-color',color);
+      const mask = body => 'url("data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'+body+'</svg>') + '")';
+      mark.style.setProperty('--sea-body', mask('<path d="'+path+'"/>'));
+      mark.style.setProperty('--sea-eyes', mask([x-4.7,x+4.7].map(cx=>'<ellipse cx="'+cx+'" cy="'+y+'" rx="2.2" ry="3.3"/>').join('')));
+      mark.style.setProperty('--sea-face', y/48*100+'%');
+    }
+    if (mark.dataset.seaState !== state) mark.dataset.seaState = state;
+  }
+
+  function syncSidebarSleeping() {
+    for (const request of watched?.requests.values() ?? []) {
+      if (request.type !== 'Takeover' || request.data?.target !== 'browser') continue;
+      const row = document.querySelector('[data-row-key^="' + CSS.escape(request.id) + '@"]');
+      row?.querySelector('.sand-message-card')?.classList.add('zivora-handoff');
+    }
+    const chat = document.querySelector('main.sand-chat');
+    if (chat) {
+      const welcome = chat.querySelector('.zivora-welcome');
+      const empty = !chat.querySelector('.sand-chat-header__avatar, [data-row-key]') &&
+        [...chat.querySelectorAll('span')].some(el => el.textContent === '还没有消息');
+      if (!empty) welcome?.remove();
+      else if (!welcome) {
+        const greeting = document.createElement('div');
+        greeting.className = 'zivora-welcome';
+        const friend = document.createElement('i');
+        oceanMark(friend, 'ocean', 'idle');
+        greeting.append(friend, '知意而行 · Zivora');
+        chat.append(greeting);
+      }
+    }
+    const identity = document.querySelector('.sand-chat-header__avatar .sand-agent-avatar');
+    oceanMark(identity, watched?.agentId, watched?.phase === 'waiting' ? 'waiting' : watched?.live?.isRunning ? 'working' : 'idle');
+    for (const button of document.querySelectorAll('[data-shell-region="sidebar"] button[aria-label], nav button[aria-label], aside button[aria-label]')) {
+      const label = (button.getAttribute('aria-label') || '').trim();
+      const entry = [...agents.entries()].find(([, v]) => {
+        const title = (v.chat?.title ?? v.bot?.name ?? '').trim();
+        return title && (label === title || label.startsWith(title + ' ') || label.startsWith(title + ',') || label.startsWith(title + '，') || label.startsWith(title + '·'));
+      });
+      const id = entry?.[0];
+      const chat = entry?.[1]?.chat;
+      const isActive = (!!chat?.id && watched?.chatId === chat.id) || button.getAttribute('aria-current') === 'page';
+      if (isActive && id) sleepingAgents.delete(id);
+      const hasUnreadDot = !!button.querySelector('[aria-label*="未读"], [title*="未读"]') || chat?.proactive_unread === true;
+      const isRunning = !!id && watched?.agentId === id && ['thinking', 'working', 'streaming', 'waiting'].includes(watched?.phase);
+      const isSleeping = !isActive && !isRunning && ((!!id && sleepingAgents.has(id)) || hasUnreadDot);
+      const mark = button.querySelector('.sand-grok-bot-mark');
+      const seaId = button.dataset.agentId || id;
+      oceanMark(mark, seaId, isRunning ? 'working' : isActive ? 'active' : isSleeping ? 'sleep' : 'idle');
+      if (isSleeping) {
+        button.setAttribute('data-orca-sleeping', 'true');
+        if (mark) {
+          mark.setAttribute('data-grok-state', 'sleeping');
+          mark.setAttribute('data-paused', 'true');
+        }
+      } else {
+        button.removeAttribute('data-orca-sleeping');
+        if (mark?.getAttribute('data-grok-state') === 'sleeping') {
+          mark.setAttribute('data-grok-state', 'idle');
+          mark.removeAttribute('data-paused');
+        }
+      }
+    }
+  }
+
+  let sleepRaf = 0;
+  new MutationObserver(() => {
+    if (sleepRaf) return;
+    sleepRaf = requestAnimationFrame(() => { sleepRaf = 0; syncSidebarSleeping();
+      if (watched?.viewBoundary != null) acknowledgeVisible(watched);
+    });
+  }).observe(document.documentElement, { childList: true, subtree: true });
+
+  function acknowledgeVisible(current) {
+    if (!current?.ready || current !== watched || document.hidden || current.checkFrame) return;
+    current.checkFrame = requestAnimationFrame(() => {
+      current.checkFrame = null;
+      if (current !== watched || document.hidden) return;
+      const stage = document.querySelector('main')?.getBoundingClientRect();
+      if (!stage) return;
+      const newest = [...current.messages.values()].reverse().find(message => {
+        if (!message.proactive || current.acknowledged.has(message.id)) return false;
+        const key = CSS.escape(message.id);
+        const entry = document.querySelector(`[data-entry-id="${key}"], [data-row-key^="${key}@"]`);
+        const bounds = entry?.checkVisibility() ? entry.getBoundingClientRect() : null;
+        return bounds && bounds.bottom > Math.max(0, stage.top) &&
+          bounds.top < Math.min(innerHeight, stage.bottom);
+      });
+      if (!newest) return;
+      current.acknowledged.add(newest.id);
+      json(chatPath(current.chatId) + '/read', 'POST', { through_message_id: newest.id })
+        .then(result => { if (!result.proactive_unread) current.viewBoundary = null; })
+        .catch(() => current.acknowledged.delete(newest.id));
+    });
+  }
+  document.addEventListener('scroll', () => acknowledgeVisible(watched), true);
+  document.addEventListener('visibilitychange', () => acknowledgeVisible(watched));
+
+  async function watch(agentId, chatId) {
+    if (new URLSearchParams(location.search).has('debug')) console.info('[orca] watch', agentId, chatId, 'cached:', watched?.chatId);
+    if (watched?.agentId === agentId && watched.chatId === chatId) return watched.initial;
+    watched?.cancelInitial?.();
+    clearTimeout(watched?.statusTimer);
+    watched?.source?.close();
+    const chat = agents.get(agentId)?.chat;
+    const current = { agentId, chatId, eventCount: 0, workers: new Map(), messages: new Map(), requests: new Map(), artifacts: [], acknowledged: new Set(),
+      viewBoundary: chat?.proactive_unread ? (chat.unread_since || chat.updated_at) * 1000 - 1 : null };
+    watched = current;
+    refreshRoutineSummary(current);
+    current.initial = (async () => {
+      const result = await json('/api/library?chat_id=' + encodeURIComponent(chatId));
+      if (watched !== current) return { entries: [], nextBeforeSeq: null };
+      const source = await openStream(chatId);
+      if (watched !== current) { source.close(); return { entries: [], nextBeforeSeq: null }; }
+      current.source = source;
+      current.artifacts = result.artifacts;
+      return new Promise((resolve, reject) => {
+        const disconnected = () => {
+          if (!current.ready) {
+            clearTimeout(initialTimer);
+            source.close();
+            if (watched === current) watched = null;
+            reject(new Error('Orca conversation stream disconnected'));
+          } else if (watched === current) {
+            setActivity(current, 'idle');
+            showFailure(current, 'connection-' + chatId, '连接中断，正在重新连接。');
+            // 指数退避重连；成功后再清掉提示，避免一直卡在“正在重新连接”。
+            const retry = (attempt) => {
+              if (watched !== current) return;
+              if (attempt > 8) {
+                showFailure(current, 'connection-' + chatId, '连接中断，请刷新页面重试。');
+                return;
+              }
+              setTimeout(() => {
+                if (watched !== current) return;
+                watched = null;
+                watch(agentId, chatId).then(() => {
+                  const next = watched;
+                  if (next && next.notice?.id === 'connection-' + chatId) {
+                    next.notice = null;
+                    publishTranscript(next);
+                  }
+                }).catch(() => retry(attempt + 1));
+              }, Math.min(800 * 2 ** attempt, 8000));
+            };
+            retry(0);
+          }
+        };
+        const initialTimer = setTimeout(disconnected, 15000);
+        current.cancelInitial = () => {
+          clearTimeout(initialTimer);
+          resolve({ entries: [], nextBeforeSeq: null });
+        };
+        source.onerror = disconnected;
+        source.onopen = () => {
+          if (watched !== current || !current.ready) return;
+          if (current.notice?.id === 'connection-' + chatId) {
+            current.notice = null;
+            publishTranscript(current);
+          }
+          reconcileActivity(current);
+        };
+        source.onmessage = event => {
+          if (watched !== current) return;
+          current.eventCount++;
+          const data = JSON.parse(event.data);
+          if (new URLSearchParams(location.search).has('debug')) console.info('[orca] sse2', data && data.type);
+          if (new URLSearchParams(location.search).has('debug')) console.info('[orca] sse', data && data.type);
+          const { id, type } = data;
+          const message = current.messages.get(id);
+          switch (type) {
+            case 'snapshot':
+              clearTimeout(initialTimer);
+              current.notice = null;
+              current.workers.clear();
+              current.lastDetail = null;
+              for (const item of data.messages) trackWorker(current, item);
+              current.messages = new Map(data.messages.map(item => [item.id, item]));
+              restoreWork(current, data);
+              break;
+            case 'request':
+              current.requests.set(data.request.id, data.request);
+              setActivity(current, 'waiting');
+              break;
+            case 'request_closed':
+              current.requests.delete(id);
+              pendingRequests.delete(id);
+              if (!current.requests.size) reconcileActivity(current);
+              break;
+            case 'message': {
+              const scheduled = !!current.scheduledTurn && data.message.turn_id === current.scheduledTurn;
+              if (scheduled && data.message.role === 'assistant') {
+                if (data.message.status === 'in_progress' || !data.message.text) return;
+                data.message.proactive = true;
+              }
+              if (data.message.proactive && current.viewBoundary === null) {
+                current.viewBoundary = data.message.created_at * 1000 - 1;
+              }
+              if (data.message.room_prompt) reconcileActivity(current);
+              trackWorker(current, data.message);
+              current.messages.set(data.message.id, data.message);
+              if (data.message.role === 'assistant' && data.message.text) {
+                updateRowPreview(current.agentId, data.message.text);
+              }
+              const toolCalls = data.message.tool_calls;
+              if (data.message.role === 'assistant' && toolCalls?.length && current.phase !== 'waiting') {
+                const call = toolCalls[toolCalls.length - 1];
+                setActivity(current, 'working', call.activity ? mapActivity('working', 'set_status', { text: call.activity }) : mapActivity('working', call.name, call.args || { preview: call.preview }));
+              } else if (data.message.role === 'tool' && current.phase !== 'waiting') {
+                if (data.message.tool === 'manage_routine') refreshRoutineSummary(current);
+                const worker = workerActivity(current);
+                if (worker) setActivity(current, 'working', worker);
+                else if (data.message.status === 'completed' && !data.message.error &&
+                         ['export_calendar_file', 'draft_email', 'revise_email'].includes(data.message.tool)) {
+                  const text = data.message.tool === 'export_calendar_file' ? '正在整理日历文件' : '正在整理邮件草稿';
+                  setActivity(current, 'working', mapActivity('working', 'set_status', { text }));
+                } else if (data.message.status === 'completed' || data.message.error) {
+                  current.lastDetail = null;
+                  setActivity(current, 'thinking', mapActivity('thinking'));
+                }
+              } else if (data.message.role === 'assistant' && data.message.status === 'in_progress') {
+                setActivity(current, data.message.text ? 'streaming' : 'thinking',
+                  data.message.text ? undefined : mapActivity('thinking'));
+              }
+              if (data.message.role === 'user') {
+                const pending = pendingSends.get(current.chatId);
+                if (pending?.text === data.message.text && !pending.messageId) {
+                  pending.messageId = data.message.id;
+                  noncesByMessage.set(data.message.id, pending.nonce);
+                  pendingSends.delete(current.chatId);
+                }
+              }
+              break;
+            }
+            case 'delta':
+              if (message?.role === 'assistant') {
+                message.text = (message.text ?? '') + data.text;
+                setActivity(current, 'streaming');
+              }
+              break;
+            case 'thinking':
+              setActivity(current, 'thinking', mapActivity('thinking'));
+              return;
+            case 'patch':
+              if (message) Object.assign(message, data.changes);
+              break;
+            case 'turn':
+              if (data.state === 'running') {
+                current.lastDetail = null;
+                current.notice = null;
+                current.scheduledTurn = data.source === 'schedule' ? data.turn_id : null;
+                setActivity(current, 'thinking', mapActivity('thinking'));
+              } else {
+                settleActivity(current, data);
+              }
+              return;
+            default:
+              return;
+          }
+          if (current.ready) {
+            publishTranscript(current);
+          } else {
+            current.ready = true;
+            current.cancelInitial = null;
+            resolve(currentTranscript(current));
+          }
+          acknowledgeVisible(current);
+        };
+      });
+    })().catch(error => {
+      if (watched === current) watched = null;
+      throw error;
+    });
+    return current.initial;
+  }
+
+  async function scheduleRows(agentId) {
+    const chat = agents.get(agentId)?.chat;
+    if (!chat) return [];
+    return (await json('/api/activity')).scheduled.filter(row => row.chat_id === chat.id);
+  }
+
+  function nativeSchedule(record) {
+    const localTime = new Intl.DateTimeFormat('zh-CN', { timeZone: record.timezone,
+      hour: '2-digit', minute: '2-digit' });
+    const millis = timestamp => timestamp == null ? null : timestamp * 1000;
+    let schedule = '';
+    let triggerDescription;
+    if (record.kind === 'event') {
+      triggerDescription = `收到外部事件 · ${record.event_type}`;
+    } else if (record.kind === 'every') {
+      const minutes = record.every_minutes;
+      triggerDescription = `每 ${minutes} 分钟`;
+      if (60 % minutes === 0) schedule = `*/${minutes} * * * *`;
+      else if (minutes % 60 === 0 && 24 % (minutes / 60) === 0) schedule = `0 */${minutes / 60} * * *`;
+    } else if (record.kind === 'daily') {
+      const [hour, minute] = record.daily.split(':').map(Number);
+      schedule = `${minute} ${hour} * * ${record.weekdays?.map(day => day % 7).join(',') || '*'}`;
+      triggerDescription = `${record.weekdays ? '指定日期' : '每天'} ${record.daily}`;
+    } else {
+      triggerDescription = localTime.format(millis(record.at));
+    }
+    return {
+      id: record.id, name: record.watch && record.watch_url ? new URL(record.watch_url).hostname : record.prompt.slice(0, 60),
+      prompt: record.prompt,
+      trigger: record.kind === 'event' ? { type: 'webhook' } : { type: 'cron', schedule, timezone: record.timezone },
+      triggerDescription, isEnabled: !record.paused, createdAt: millis(record.created_at),
+      lastRunAt: millis(record.last_run), nextRunAt: millis(record.next_run),
+      runs: [], filePath: '',
+    };
+  }
+
+  async function getAgentAutomations({ id }) {
+    return (await scheduleRows(id)).map(nativeSchedule);
+  }
+
+  async function mutateAutomation({ id, automationId }, action) {
+    const rows = await scheduleRows(id);
+    if (!rows.some(row => row.id === automationId)) throw new Error('这条例行任务已不存在。');
+    const route = '/api/schedules/' + encodeURIComponent(automationId);
+    await json(route + (action ? '/' + action : ''), action ? 'POST' : 'DELETE');
+    if (action !== 'run') return getAgentAutomations({ id });
+  }
+
+  const rpc = {
+    getAgentAutomations,
+    setAgentAutomationEnabled: args => mutateAutomation(args, args.isEnabled ? 'resume' : 'pause'),
+    deleteAgentAutomation: args => mutateAutomation(args),
+    runAgentAutomationNow: args => mutateAutomation(args, 'run'),
+    async sendDraft(args) {
+      const id = args.entryId ?? args.id;
+      if (!id) throw new Error('Unknown draft');
+      return json('/api/drafts/' + encodeURIComponent(id) + '/send', 'POST',
+        args.draft ? { draft: args.draft } : {});
+    },
+    async discardDraft(args) {
+      const id = args.entryId ?? args.id;
+      if (!id) throw new Error('Unknown draft');
+      return json('/api/drafts/' + encodeURIComponent(id) + '/discard', 'POST');
+    },
+    getForeverBoxStatus: computerStatus,
+    async ensureForeverBox(args) {
+      const agentId = args.agentId ?? args.id;
+      const state = await computerStatus({ agentId });
+      if (args.wake !== false && state.vncUrl && agents.get(agentId)?.chat) {
+        await json('/api/control/wake/' + encodeURIComponent(agents.get(agentId).chat.id), 'POST');
+        return computerStatus({ agentId });
+      }
+      return state;
+    },
+    handBackForeverBox() {},
+    setScreenSeat: () => true,
+    listAgents: roster,
+    countAgents: async () => (await roster()).length,
+    getMainAgent: async () => {
+      const rows = await roster();
+      return { agentId: firstChat?.id ?? rows[0]?.id };
+    },
+    resolveAgentCreation: () => ({ kind: 'temporal', scope: 'personal' }),
+    async createAgent(args) {
+      const bot = await json('/api/bots', 'POST', profile(args));
+      const chat = await json('/api/chats', 'POST', {
+        title: bot.name,
+        bot_id: bot.id,
+        kickstart: args?.introductionSuppressed !== true,
+      });
+      return { agent: toAgent(chat.id, chat.title, chat, bot), transcript: [] };
+    },
+    async updateAgent(args) {
+      const id = args.agentId ?? args.id;
+      const previous = agents.get(id);
+      const changes = args.patch ?? args.changes ?? args;
+      const values = profile(changes);
+      const bot = previous?.bot && await json('/api/bots/' + previous.bot.id, 'PATCH', values);
+      let chat = previous?.chat;
+      if (chat && values.name) chat = await json(chatPath(chat.id), 'PATCH', { title: values.name });
+      return { agent: toAgent(id, chat?.title ?? bot?.name, chat, bot) };
+    },
+    async getAgentTranscriptTail(args) {
+      const id = args.id ?? args.agentId;
+      const chat = agents.get(id)?.chat;
+      if (!chat) return { entries: [], nextBeforeSeq: null };
+      const current = watched;
+      if (current?.chatId === chat.id) return current.initial.then(() => currentTranscript(current));
+      const { artifacts } = await json('/api/library?chat_id=' + encodeURIComponent(chat.id));
+      return readTranscript(chat.id, artifacts);
+    },
+    async openAgentTail(args) {
+      const agentId = args.id ?? args.agentId;
+      const chat = agents.get(agentId)?.chat;
+      if (chat) {
+        const state = await computerStatus({ agentId });
+        publish('forever-box', state);
+      }
+      if (!chat) return { entries: [], nextBeforeSeq: null };
+      return watch(agentId, chat.id);
+    },
+    async sendPrompt(args) {
+      const { agentId, clientNonce, prompt } = args;
+      if (accepted.has(clientNonce)) return accepted.get(clientNonce);
+      // Reserve the nonce before watch() or chat creation can yield.
+      const promise = Promise.resolve().then(async () => {
+        const agent = agents.get(agentId);
+        if (!agent) throw new Error('Orca conversation was not found');
+        if (!agent.chat) {
+          agent.chat = await json('/api/chats', 'POST', { title: agent.bot.name, bot_id: agent.bot.id });
+        }
+        await watch(agentId, agent.chat.id);
+        const pending = { nonce: clientNonce, text: prompt.trim() };
+        pendingSends.set(agent.chat.id, pending);
+        return json(chatPath(agent.chat.id) + '/messages', 'POST', { text: prompt,
+          attachments: (args.attachmentPaths ?? []).map(uploadId).filter(Boolean) })
+          .then(result => {
+            const echoEntryId = result.message_id ?? pending.messageId;
+            if (echoEntryId) noncesByMessage.set(echoEntryId, clientNonce);
+            const current = watched;
+            if (current?.agentId === agentId) publishTranscript(current);
+            if (pendingSends.get(agent.chat.id) === pending) pendingSends.delete(agent.chat.id);
+            return { accepted: true, status: 'accepted', clientNonce, echoEntryId };
+          });
+      });
+      accepted.set(clientNonce, promise);
+      try { return await promise; }
+      catch (error) {
+        accepted.delete(clientNonce);
+        const chatId = agents.get(agentId)?.chat?.id;
+        if (pendingSends.get(chatId)?.nonce === clientNonce) pendingSends.delete(chatId);
+        throw error;
+      }
+    },
+    async promptAcceptanceStatus({ clientNonce }) {
+      const found = accepted.get(clientNonce);
+      return found ? { outcome: 'found', record: await found } : { outcome: 'not-found' };
+    },
+    async deleteChats(ids, deleteBots = false) {
+      const list = Array.isArray(ids) ? ids.filter(item => typeof item === 'string' && item) : [];
+      const failed = [];
+      let ok = false;
+      for (const id of list) {
+        try {
+          const entry = agents.get(id);
+          const chatId = entry?.chat?.id ?? (id.startsWith('bot_') ? null : id);
+          const botId = entry?.bot?.id ?? (id.startsWith('bot_') ? id : null);
+          // The backend cascades bot deletion. A chat never owns its siblings.
+          if (deleteBots) {
+            if (!botId || botId.startsWith('bot_guide_') || botId === 'bot_default_1') {
+              failed.push(id);
+              continue;
+            }
+            await json('/api/bots/' + encodeURIComponent(botId), 'DELETE');
+          } else {
+            if (!chatId) { failed.push(id); continue; }
+            await json(chatPath(chatId), 'DELETE');
+          }
+          for (const [key, row] of agents) {
+            if (deleteBots ? row.bot?.id !== botId : row.chat?.id !== chatId) continue;
+            if (watched?.agentId === key || (row.chat && watched?.chatId === row.chat.id)) {
+              watched.cancelInitial?.();
+              clearTimeout(watched.statusTimer);
+              watched.source?.close();
+              watched = null;
+            }
+            agents.delete(key);
+            sleepingAgents.delete(key);
+          }
+          ok = true;
+        } catch {
+          failed.push(id);
+        }
+      }
+      if (ok) {
+        try {
+          const updated = await roster();
+          const nextActive = (watched?.agentId && updated.some(a => a.id === watched.agentId))
+            ? watched.agentId
+            : (updated[0]?.id ?? null);
+          publish('agents', { agents: updated, activeAgentId: nextActive });
+        } catch {}
+      }
+      // 删除失败原先是静默的（只回 {ok, failed}），用户只知道"没删掉"却不知道为什么。
+      // 复用连接中断那套提示通道，把失败条数和原因摆到对话里。
+      if (failed.length && watched) {
+        showFailure(watched, 'delete-failed-' + failed.length,
+          '有 ' + failed.length + ' 项没能删掉，刷新后仍会在列表里。常见原因是它名下还有别的会话或上传文件未清完。');
+      }
+      return { ok, failed };
+    },
+    async submitUserForm({ agentId, entryId, values, formValues, fieldValues, value }) {
+      const pending = pendingRequests.get(entryId);
+      if (!pending || pending.request.type !== 'AskForm') return false;
+      let submitted = values ?? formValues ?? fieldValues ?? value ?? {};
+      if (typeof submitted === 'string') {
+        try { submitted = JSON.parse(submitted); } catch {}
+      }
+      const map = {};
+      if (submitted && typeof submitted === 'object' && !Array.isArray(submitted)) {
+        const source = submitted.values && typeof submitted.values === 'object' ? submitted.values : submitted;
+        for (const [key, item] of Object.entries(source)) {
+          if (item == null || typeof item !== 'object') map[key] = String(item ?? '');
+        }
+      } else if (Array.isArray(submitted)) {
+        for (const item of submitted) {
+          if (item && typeof item === 'object') {
+            const key = item.id ?? item.name ?? item.field;
+            if (key) map[key] = String(item.value ?? item.answer ?? '');
+          }
+        }
+      }
+      await json(chatPath(pending.chatId) + '/requests/' + encodeURIComponent(entryId), 'POST', { value: { values: map } });
+      const current = watched;
+      if (current?.chatId === pending.chatId) {
+        current.requests.delete(entryId);
+        publishTranscript(current);
+      }
+      pendingRequests.delete(entryId);
+      return true;
+    },
+    async respondToRequest({ requestId, decision }) {
+      const pending = pendingRequests.get(requestId);
+      const chatId = pending?.chatId ?? watched?.chatId;
+      if (!requestId || !chatId) return { ok: false };
+      const answer = { approved: decision !== 'deny', remember: decision === 'always' };
+      await json(chatPath(chatId) + '/requests/' + encodeURIComponent(requestId), 'POST', { value: answer });
+      if (watched?.chatId === chatId) {
+        watched.requests.delete(requestId);
+        publishTranscript(watched);
+      }
+      pendingRequests.delete(requestId);
+      return { ok: true };
+    },
+    async respondToWidget({ agentId, entryId, value }) {
+      const pending = pendingRequests.get(entryId);
+      if (!pending || agents.get(agentId)?.chat?.id !== pending.chatId) return null;
+      if (pending.request.type === 'AskForm') {
+        let submitted = value;
+        if (typeof submitted === 'string') {
+          try { submitted = JSON.parse(submitted); } catch {}
+        }
+        const map = {};
+        if (submitted && typeof submitted === 'object' && !Array.isArray(submitted)) {
+          const source = submitted.values && typeof submitted.values === 'object' ? submitted.values : submitted;
+          for (const [key, item] of Object.entries(source)) {
+            if (item == null || typeof item !== 'object') map[key] = String(item ?? '');
+          }
+        } else if (Array.isArray(submitted)) {
+          for (const item of submitted) {
+            if (item && typeof item === 'object') {
+              const key = item.id ?? item.name ?? item.field;
+              if (key) map[key] = String(item.value ?? item.answer ?? '');
+            }
+          }
+        }
+        await json(chatPath(pending.chatId) + '/requests/' + encodeURIComponent(entryId), 'POST', { value: { values: map } });
+        const current = watched;
+        if (current?.chatId === pending.chatId) {
+          current.requests.delete(entryId);
+          publishTranscript(current);
+        }
+        pendingRequests.delete(entryId);
+        return true;
+      }
+      let values = value;
+      if (typeof values === 'string' && values.startsWith('[')) {
+        try { values = JSON.parse(values); } catch {}
+      }
+      values = (Array.isArray(values) ? values : [values]).filter(item => typeof item === 'string');
+      let answer;
+      const card = pending.card ?? pending.request.card;
+      if (card) {
+        const chosen = values[0];
+        if (pending.request.type === 'Takeover' && ['open','打开工作电脑'].includes(chosen)) {
+          selectedHandoff = entryId;
+          document.querySelector('button[aria-label="Bot 的电脑"][aria-pressed="false"]')?.click();
+          return null;
+        }
+        const choice = pending.request.type === 'Takeover' && chosen === '取消接管' ? 'cancel' : chosen;
+        const action = (card.actions ?? []).find(item => item.id === choice || item.label === chosen);
+        if (!action || typeof action.answer !== 'object') return null;
+        answer = action.answer;
+      } else if (pending.request.type === 'Approval') {
+        const choice = values[0];
+        if (!['deny', 'once', 'always'].includes(choice) || (choice === 'always' && !pending.remember)) return null;
+        answer = { approved: choice !== 'deny', remember: choice === 'always' };
+      } else {
+        const labels = new Set(pending.request.data.options.map(option => option.label));
+        const selected = values.filter(value => labels.has(value));
+        answer = { selected: pending.request.data.multi_select ? selected : selected.slice(0, 1),
+          other: pending.request.data.allow_other ? values.find(value => !labels.has(value)) ?? '' : '' };
+      }
+      await json(chatPath(pending.chatId) + '/requests/' + encodeURIComponent(entryId), 'POST', { value: answer });
+      const current = watched;
+      if (current?.chatId === pending.chatId) {
+        current.requests.delete(entryId);
+        publishTranscript(current);
+      }
+      pendingRequests.delete(entryId);
+      return { ok: true };
+    },
+    async interruptAgentRun({ id, agentId = id }) {
+      const chat = agents.get(agentId)?.chat;
+      if (chat) return json(chatPath(chat.id) + '/stop', 'POST');
+    },
+  };
+
+  // Keep the native file viewer and its source tab. Never load generated code
+  // in the host origin or put bearer credentials in an iframe URL.
+  const previewFrames = new WeakMap();
+  async function openWebPreview(frame) {
+    const src = frame.getAttribute('src');
+    if (previewFrames.get(frame) === src) return;
+    previewFrames.set(frame, src);
+    const path = decodeURIComponent(src.split('#orca-preview=')[1]);
+    const id = uploadId(path);
+    const panel = frame.closest('.sand-file-viewer__panel');
+    if (!id || !panel) return;
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.referrerPolicy = 'no-referrer';
+    const current = () => frame.isConnected && frame.getAttribute('src') === src;
+    let ticket = 0;
+    async function show(target) {
+      const seq = ++ticket;
+      try {
+        const response = await file(target);
+        if (!response) throw Error();
+        const page = await response.text();
+        if (!current() || seq !== ticket) return;
+        frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'">` + page;
+      } catch {
+        if (current() && seq === ticket) frame.srcdoc = '<body style="color:#999;font:14px system-ui">作品暂时无法打开，请重新打开或下载。';
+      }
+    }
+    await show(path);
+    if (!current() || !watched) return;
+    const { artifacts } = await json('/api/library?chat_id=' + encodeURIComponent(watched.chatId));
+    if (!current()) return;
+    const owner = watched;
+    const selected = artifacts.find(a => a.id === id);
+    if (!selected) return;
+    const form = document.createElement('form');
+    form.className = 'orca-edit-page';
+    const input = document.createElement('input');
+    input.placeholder = '基于第 ' + selected.revision + ' 版修改…';
+    input.setAttribute('aria-label', '修改这版作品');
+    input.maxLength = 19000;
+    input.required = true;
+    const submit = document.createElement('button');
+    submit.textContent = '↑';
+    submit.setAttribute('aria-label', '提交修改');
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    form.append(input, status, submit);
+    panel.append(form);
+    form.onkeydown = e => { if (e.key !== 'Escape') e.stopPropagation(); };
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const text = input.value.trim();
+      if (!text || submit.disabled || !current()) return;
+      if (owner.chatId !== watched?.chatId) { status.textContent = '请重新打开作品'; return; }
+      input.readOnly = submit.disabled = true;
+      status.textContent = '提交中';
+      try {
+        await json(chatPath(owner.chatId) + '/messages', 'POST', {
+          text: '基于「' + selected.name + '」第 ' + selected.revision + ' 版修改：' + text,
+          edit_artifact: id,
+        });
+        status.textContent = '已提交';
+        if (current()) panel.querySelector('button[aria-label="关闭预览"]')?.click();
+      } catch {
+        input.readOnly = submit.disabled = false;
+        status.textContent = '未能提交，请重试';
+      }
+    };
+    const removeForm = new MutationObserver(() => {
+      if (!current()) { form.remove(); removeForm.disconnect(); }
+    });
+    removeForm.observe(document.body, {childList:true, subtree:true, attributes:true, attributeFilter:['src']});
+    const series = selected.series_id;
+    if (!series) return;
+    const versions = artifacts.filter(a => a.series_id === series && a.mime === 'text/html')
+      .sort((a,b) => b.revision - a.revision);
+    if (versions.length < 2) return;
+    const select = document.createElement('select');
+    select.className = 'orca-preview-revisions';
+    select.setAttribute('aria-label', '预览版本');
+    for (const v of versions) select.add(new Option('第 ' + v.revision + ' 版', v.id, false, v.id === id));
+    // Reopen the actual attachment so source and download follow the same revision.
+    select.onchange = () => {
+      const target = document.querySelector(`[data-row-key^="file-${CSS.escape(select.value)}@"] button`);
+      if (!target) {
+        select.value = id;
+        return;
+      }
+      panel.querySelector('button[aria-label="关闭预览"]')?.click();
+      requestAnimationFrame(() => target.click());
+    };
+    panel.querySelector('.sand-file-viewer__header').prepend(select);
+    const cleanup = new MutationObserver(() => {
+      if (!current()) { select.remove(); cleanup.disconnect(); }
+    });
+    cleanup.observe(document.body, {childList:true, subtree:true, attributes:true, attributeFilter:['src']});
+  }
+  const previewSelector = 'iframe[src^="about:blank#orca-preview="]';
+  new MutationObserver(records => {
+    for (const change of records) {
+      for (const el of change.type === 'attributes' ? [change.target] : change.addedNodes) {
+        if (el.nodeType !== 1) continue;
+        const frame = el.matches(previewSelector) ? el : el.querySelector(previewSelector);
+        if (frame) openWebPreview(frame).catch(e => console.warn('Preview:', e.message));
+      }
+    }
+  }).observe(document.documentElement, {childList:true, subtree:true, attributes:true, attributeFilter:['src']});
+
+  async function file(path) {
+    const id = uploadId(path);
+    if (!id) return null;
+    await session();
+    const response = await request('/api/uploads/' + encodeURIComponent(id));
+    return response.ok ? response : null;
+  }
+
+  function uploadId(path) {
+    return typeof path === 'string' ? /^\/orca-files\/([\w-]+)\/[^/]+$/.exec(path)?.[1] : undefined;
+  }
+
+  function filePath({ id, name }) {
+    return '/orca-files/' + encodeURIComponent(id) + '/' + encodeURIComponent(name);
+  }
+
+  async function download(path, name) {
+    const response = await file(path);
+    if (!response) return;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = name ?? fileNames.get(path) ?? '文件';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
+
+  let deletingTitle = null;
+  let lastClickedBtn = null;
+
+  document.addEventListener('pointerdown', event => {
+    const btn = event.target instanceof Element
+      ? event.target.closest('[data-shell-region="sidebar"] button[aria-label], nav button[aria-label], aside button[aria-label]')
+      : null;
+    if (btn) lastClickedBtn = btn;
+  }, true);
+
+  function purgeLocalRoster(targetId) {
+    // 渲染层的持久化 key 是 `orca.renderer.record.sand.client.slice.<account>.<slice>`，
+    // 老代码只清 `orca.renderer.record.last-roster` / `last-selection` 这些旧键，
+    // 删掉「当前打开的会话」后 selection/main-agent 仍指向已删除的 id，
+    // 下次加载就会 roster transport-failure、侧栏空掉。这里按内容清理所有相关缓存。
+    try {
+      const stale = [];
+      for (const key of Object.keys(localStorage)) {
+        if (!/roster|selection|agent-refs|replicas|last-agent/i.test(key)) continue;
+        const raw = localStorage.getItem(key);
+        if (raw && targetId && raw.includes(targetId)) stale.push(key);
+      }
+      for (const key of stale) localStorage.removeItem(key);
+      // 删掉的是当前会话时，把「当前选中」也一并清掉，避免去拉一个不存在的会话。
+      for (const key of Object.keys(localStorage)) {
+        if (!/selection/i.test(key)) continue;
+        try {
+          const parsed = JSON.parse(localStorage.getItem(key));
+          const value = parsed?.value ?? parsed;
+          if (value && (value.agentId === targetId || value.id === targetId || value.chatId === targetId)) {
+            localStorage.removeItem(key);
+          }
+        } catch { /* 非 JSON 的缓存直接留着 */ }
+      }
+    } catch {}
+  }
+
+  // The original renderer's delete confirm depends on a transport hook that
+  // the browser host does not expose, so the dialog closes without deleting.
+  // Catch the confirm click, delete through the real API, purge cached roster, and reload.
+  // 原版右键菜单是 Electron 原生 Menu.popup，浏览器里根本不存在，
+  // 所以克隆里右键没有任何入口——自己补一个最小菜单（删除 → 确认删除）。
+  let orcaMenu = null;
+  function closeOrcaMenu() { orcaMenu?.remove(); orcaMenu = null; }
+  function showOrcaMenu(x, y, rowId, title) {
+    closeOrcaMenu();
+    const menu = document.createElement('div');
+    menu.id = 'orca-context-menu';
+    Object.assign(menu.style, { position: 'fixed', left: x + 'px', top: y + 'px', zIndex: 999999,
+      minWidth: '148px', padding: '6px', borderRadius: '10px', fontSize: '13px', lineHeight: '20px',
+      background: 'light-dark(#ffffff,#1f1f1f)', color: 'light-dark(#1c1c1c,#f5f5f5)',
+      border: '1px solid light-dark(rgba(0,0,0,.12),rgba(255,255,255,.14))',
+      boxShadow: '0 8px 24px rgba(0,0,0,.28)' });
+    const item = (label, onClick, danger) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      Object.assign(b.style, { display: 'block', width: '100%', textAlign: 'left', padding: '6px 8px',
+        background: 'transparent', border: '0', borderRadius: '6px', cursor: 'pointer',
+        color: danger ? '#ff5c5c' : 'inherit', font: 'inherit' });
+      b.onmouseenter = () => { b.style.background = 'light-dark(rgba(0,0,0,.06),rgba(255,255,255,.08))'; };
+      b.onmouseleave = () => { b.style.background = 'transparent'; };
+      b.onclick = onClick;
+      menu.appendChild(b);
+      return b;
+    };
+    // 对齐原版右键菜单（实测 8 项）：先补能力齐备的几项，删除仍放最后。
+    const agent = agents.get(rowId);
+    const botId = agent?.bot?.id;
+    const chatId = agent?.chat?.id;
+    if (botId) {
+      item('重命名 Bot', async () => {
+        closeOrcaMenu();
+        const next = window.prompt('新的 Bot 名称', title);
+        if (!next) return;
+        try {
+          await json('/api/bots/' + encodeURIComponent(botId), 'PATCH', { name: next.trim() });
+          const updated = await roster();
+          publish('agents', { agents: updated, activeAgentId: watched?.agentId ?? updated[0]?.id ?? null });
+        } catch (error) { console.warn('[orca] rename failed', error); }
+      });
+    }
+    if (chatId) {
+      item('标为已读', async () => {
+        closeOrcaMenu();
+        try { await json(chatPath(chatId) + '/read', 'POST', {}); } catch {}
+        await roster().then(updated => publish('agents', { agents: updated, activeAgentId: watched?.agentId ?? updated[0]?.id ?? null })).catch(() => {});
+      });
+    }
+    item('复制对话 ID', async () => {
+      closeOrcaMenu();
+      try { await navigator.clipboard.writeText(chatId || rowId); } catch {}
+    });
+    item('置顶', () => {
+      closeOrcaMenu();
+      try {
+        void fetch('/api/library/pin-item', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+          body: JSON.stringify({ item_id: chatId || rowId, pinned: true }),
+        });
+      } catch {}
+    });
+    if (chatId) item('删除此会话', () => {
+      closeOrcaMenu();
+      confirmDialog(title, false, () => deleteRow(rowId, false));
+    }, true);
+    if (botId && botId !== 'bot_default_1' && !botId.startsWith('bot_guide_')) {
+      item('删除 Bot 及全部会话', () => {
+        closeOrcaMenu();
+        confirmDialog(agent.bot.name, true, () => deleteRow(rowId, true));
+      }, true);
+    }
+    document.body.appendChild(menu);
+    orcaMenu = menu;
+    setTimeout(() => document.addEventListener('pointerdown', (e) => {
+      if (!menu.contains(e.target)) closeOrcaMenu();
+    }, { once: true, capture: true }), 0);
+  }
+
+  function confirmDialog(title, deleteBot, onConfirm) {
+    const back = document.createElement('div');
+    Object.assign(back.style, { position: 'fixed', inset: '0', zIndex: 1000001,
+      background: 'rgba(0,0,0,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center' });
+    const box = document.createElement('div');
+    Object.assign(box.style, { width: '320px', padding: '18px 20px', borderRadius: '14px',
+      background: 'light-dark(#fff,#1f1f1f)', color: 'light-dark(#1c1c1c,#f5f5f5)',
+      boxShadow: '0 20px 50px rgba(0,0,0,.4)', fontSize: '13px', lineHeight: '1.6' });
+    const heading = document.createElement('strong');
+    heading.textContent = '删除「' + title + '」？';
+    const detail = document.createElement('p');
+    detail.textContent = deleteBot ? '将删除这个 Bot 和它的全部会话，无法恢复。' : '仅删除此会话，保留 Bot 和其他会话。删除后无法恢复。';
+    box.append(heading, detail);
+    const row = document.createElement('div');
+    Object.assign(row.style, { display: 'flex', gap: '8px', justifyContent: 'flex-end' });
+    const cancel = document.createElement('button');
+    cancel.textContent = '取消';
+    Object.assign(cancel.style, { padding: '7px 16px', borderRadius: '9px', cursor: 'pointer',
+      border: '1px solid light-dark(rgba(0,0,0,.14),rgba(255,255,255,.2))', background: 'transparent', color: 'inherit' });
+    const ok = document.createElement('button');
+    ok.textContent = '删除';
+    Object.assign(ok.style, { padding: '7px 16px', borderRadius: '9px', cursor: 'pointer', border: '0',
+      background: '#e5484d', color: '#fff', fontWeight: '600' });
+    cancel.onclick = () => back.remove();
+    ok.onclick = () => { back.remove(); onConfirm(); };
+    back.addEventListener('click', event => { if (event.target === back) back.remove(); });
+    row.append(cancel, ok);
+    box.appendChild(row);
+    back.appendChild(box);
+    document.body.appendChild(back);
+  }
+
+  function toast(message) {
+    const el = document.createElement('div');
+    el.textContent = message;
+    Object.assign(el.style, { position: 'fixed', left: '50%', bottom: '72px', transform: 'translateX(-50%)',
+      zIndex: 1000000, padding: '10px 16px', borderRadius: '10px', fontSize: '13px',
+      background: 'light-dark(#1c1c1c,#f5f5f5)', color: 'light-dark(#fff,#1c1c1c)',
+      boxShadow: '0 8px 24px rgba(0,0,0,.35)' });
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 2600);
+  }
+
+  async function deleteRow(rowId, deleteBot) {
+    const result = await rpc.deleteChats([rowId], deleteBot).catch(() => ({ ok: false, failed: [rowId] }));
+    console.info('[orca] delete', rowId, result);
+    if (!result?.ok) {
+      toast('没有删掉：可能已被删除，刷新看看');
+      return;
+    }
+    purgeLocalRoster(rowId);
+    toast('已删除');
+  }
+
+  // 启动时清掉损坏的客户端持久化记录（原版报了 SAND-E0700 corrupt，会让 roster 读不出来）。
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith('orca.renderer.record.')) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      try { JSON.parse(raw); } catch { localStorage.removeItem(key); console.info('[orca] dropped corrupt record', key); }
+    }
+  } catch {}
+
+  // 例行任务面板：原版「例行任务」走 GetGrokBotAgentRoutines；这里用 /api/routines 渲染，
+  // 入口挂在侧栏底部「连接应用」按钮旁边。
+  function renderRoutineSummary() {
+    const summary = watched?.routineSummary;
+    const slot = [...document.querySelectorAll('p')].find(el => el.textContent.startsWith('例行任务是此 Bot'));
+    const old = document.getElementById('orca-current-routines');
+    if (old && (!summary || !slot || old.previousElementSibling !== slot)) {
+      if (old.previousElementSibling) old.previousElementSibling.hidden = false;
+      old.remove();
+    }
+    if (!summary || !slot) return;
+    slot.hidden = true;
+    let button = document.getElementById('orca-current-routines');
+    if (!button) {
+      button = document.createElement('button');
+      button.id = 'orca-current-routines';
+      button.onclick = () => openRoutineSheet(watched?.chatId);
+      slot.after(button);
+    }
+    if (button.textContent !== summary) button.textContent = summary;
+  }
+  async function refreshRoutineSummary(current, records) {
+    if (!current) return;
+    try {
+      const rows = records ?? (await json('/api/routines')).routines;
+      if (current !== watched) return;
+      const list = rows.filter(r => r.chat_id === current.chatId);
+      const active = list.filter(r => r.enabled);
+      current.routineSummary = list.length ? (active.length ? active.length + ' 项例行任务运行中' : '例行任务已暂停') +
+        '\n' + (active[0] ?? list[0]).name : '';
+      renderRoutineSummary();
+    } catch { /* The main panel can retry independently. */ }
+  }
+  async function openRoutineSheet(chatId) {
+    document.getElementById('orca-routine-sheet')?.remove();
+    let routines = [];
+    try {
+      const data = await json('/api/routines');
+      refreshRoutineSummary(watched, data.routines);
+      routines = (data.routines ?? []).filter(r => !chatId || r.chat_id === chatId);
+    } catch { toast('例行任务加载失败，请重试'); return; }
+    const sheet = document.createElement('dialog');
+    sheet.id = 'orca-routine-sheet';
+    sheet.setAttribute('aria-label', '例行任务');
+    const add = (host, tag, text, cls) => {
+      const node = document.createElement(tag);
+      if (cls) node.className = cls;
+      node.textContent = text;
+      host.append(node);
+      return node;
+    };
+    const time = stamp => new Date(stamp * 1000).toLocaleString('zh-CN', {
+      month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'
+    });
+    const labels = {baseline:'已记录基线', unchanged:'没有新变化', changed:'触发提醒', queued:'已排队', completed:'已完成', disabled:'连接器已关闭'};
+    const describe = status => labels[status] || (status?.includes('error') ? '检查失败' : status);
+    const head = add(sheet,'header','');
+    add(head,'strong','例行任务');
+    const close = add(head,'button','×');
+    close.setAttribute('aria-label','关闭例行任务');
+    close.onclick = () => sheet.close();
+    sheet.onclose = () => sheet.remove();
+    sheet.onclick = e => { if (e.target === sheet) sheet.close(); };
+    if (!routines.length) add(sheet,'p','在对话里告诉我想持续关注什么。');
+    for (const routine of routines) {
+      const section = add(sheet, 'section', '');
+      const top = add(section, 'div', '', 'routine-line');
+      const title = add(top, 'strong', routine.name);
+      title.title = routine.name;
+      const toggle = add(top,'button', routine.enabled ? '暂停' : '恢复');
+      const endpoint = '/api/routines/' + encodeURIComponent(routine.id);
+      const update = async (method, data) => {
+        try {
+          await json(endpoint, method, data);
+          await openRoutineSheet(chatId);
+        } catch { add(section,'p','操作未完成，请重试。'); }
+      };
+      toggle.onclick = () => update('PATCH', {enabled:!routine.enabled});
+      const meta = add(section,'div','','routine-meta');
+      if (routine.watch) {
+        const [address, condition] = routine.watch.split(' · 数值 ');
+        let host = '';
+        try { host = new URL(address.split(' · ')[0]).hostname; } catch {}
+        add(meta,'span', host || '网页监控');
+        if (condition) {
+          const [value, rule] = condition.split(' · ');
+          add(meta,'span',(rule.startsWith('高于') ? '上穿 ' : '跌破 ') + value + ' 时提醒');
+        } else add(meta,'span',routine.watch.split(' · ').slice(1).join(' · '));
+      } else add(meta,'span',routine.prompt.slice(0,110));
+      const timeline = add(section,'details','');
+      const summary = add(timeline,'summary', routine.enabled && routine.next_run_at ? '下次检查 ' + time(routine.next_run_at) : '已暂停');
+      if (routine.last_status) add(summary,'span', ' · ' + describe(routine.last_status));
+      timeline.ontoggle = async () => {
+        if (!timeline.open || timeline.dataset.loaded) return;
+        timeline.dataset.loaded = '1';
+        try {
+          const {runs} = await json(endpoint + '/runs');
+          if (!runs.length) add(timeline,'p','暂无运行记录');
+          for (const run of runs) {
+            const entry = add(timeline,'div','','routine-run');
+            add(entry,'time',time(run.started_at));
+            add(entry,'span',run.result || describe(run.status));
+          }
+        } catch { add(timeline,'p','无法读取记录'); }
+        const del = add(timeline,'button','删除任务');
+        del.onclick = () => {
+          del.textContent = '确认删除';
+          del.onclick = () => update('DELETE');
+        };
+      };
+    }
+    document.body.append(sheet);
+    sheet.showModal();
+  }
+
+  function mountRoutineButton() {
+    renderRoutineSummary();
+    const target = document.querySelector('button[aria-label="连接应用"]');
+    if (!target || document.getElementById('orca-routine-button')) return;
+    const button = document.createElement('button');
+    button.id = 'orca-routine-button';
+    button.textContent = '例行任务';
+    button.setAttribute('aria-label', '例行任务');
+    button.className = target.className;
+    Object.assign(button.style, { marginLeft: '6px' });
+    button.onclick = () => openRoutineSheet();
+    target.insertAdjacentElement('afterend', button);
+  }
+  // 官方渲染器首帧就做账户检查，异步登录来不及 —— 先把上次成功的 token 同步塞回去，
+  // 否则用户看到的是官方登录墙（"无法检查 Grok Build 账户"）。
+  (() => {
+    try {
+      const key = 'orca.next.token';
+      if (!sessionStorage.getItem(key)) {
+        const cached = localStorage.getItem('orca.cached.token');
+        if (cached) sessionStorage.setItem(key, cached);
+      }
+    } catch {}
+  })();
+
+  // 首屏可靠性：对齐 dune-reliability 的 boot 状态机（pending → ready / stuck / failed）。
+  // 原版 120s TTL + 幂等 settle；Web 端按 12s 收紧，超时就说明白，而不是让用户对着白屏。
+  window.__orcaBoot = (() => {
+    const startedAt = performance.now();
+    let outcome = 'pending';
+    let cause = '';
+    const settle = (next, why) => {
+      if (outcome !== 'pending') return;
+      outcome = next;
+      cause = why || '';
+      try {
+        document.documentElement.dataset.orcaBoot = next;
+        console.info('[boot]', next, cause, Math.round(performance.now() - startedAt) + 'ms');
+      } catch {}
+    };
+    const timer = setTimeout(() => settle('stuck', 'timeout'), 12000);
+    const ready = () => {
+      if (document.querySelector('[data-agent-id]') || document.querySelector('.sand-message-card')) {
+        clearTimeout(timer);
+        settle('ready', 'first_paint');
+        // 对齐 sand:renderer-boot-gate-landed / -opened 的两段式：
+        // 先报告"已落地"，再置"门已开"，上层据此决定是否展示骨架屏。
+        try {
+          document.documentElement.dataset.orcaBootGate = 'landed';
+          requestAnimationFrame(() => { document.documentElement.dataset.orcaBootGate = 'opened'; });
+        } catch {}
+      }
+    };
+    if (document.body) {
+      const observer = new MutationObserver(ready);
+      observer.observe(document.body, { childList: true, subtree: true });
+      ready();
+    } else {
+      document.addEventListener('DOMContentLoaded', () => {
+        const observer = new MutationObserver(ready);
+        observer.observe(document.body, { childList: true, subtree: true });
+        ready();
+      }, { once: true });
+    }
+    window.addEventListener('error', event => settle('failed', 'script_error:' + (event.message || '')), { once: true });
+    return { outcome: () => outcome, cause: () => cause, startedAt };
+  })();
+
+  // 左下角附加入口统一容器：避免与官方自带的「连接应用」「例行任务」按钮重叠
+  (() => {
+    const ensureDock = () => {
+      let dock = document.getElementById('orca-dock');
+      if (dock) return dock;
+      dock = document.createElement('div');
+      dock.id = 'orca-dock';
+      const menu = document.createElement('details');
+      const toggle = document.createElement('summary');
+      toggle.textContent = '•••';
+      toggle.setAttribute('aria-label', '更多工具');
+      menu.id = 'orca-tools';
+      const style = document.createElement('style');
+      style.textContent = `
+        #orca-tools {position:fixed;top:14px;left:12px;z-index:1000}
+        #orca-tools summary {cursor:pointer;list-style:none;text-align:center;width:32px;line-height:32px;border-radius:50%;background:light-dark(#eee,#242424)}
+        #orca-tools summary::-webkit-details-marker {display:none}
+        #orca-tools #orca-dock {display:grid;gap:4px;margin-top:6px;padding:6px;border-radius:14px;background:light-dark(#fff,#242424);box-shadow:0 4px 24px #0003}
+        #orca-tools #orca-dock a {position:static!important;color:inherit!important;border:none!important;background:transparent!important}
+        #orca-tools #orca-dock a:hover {background:#8883!important}
+        @media(max-width:800px){#orca-tools{left:54px;top:12px}}
+      `;
+      menu.append(toggle, dock);
+      document.addEventListener('click', event => {
+        if (!toggle.contains(event.target)) menu.open = false;
+      });
+      document.head.appendChild(style);
+      document.body.appendChild(menu);
+      return dock;
+    };
+    window.__orcaDock = ensureDock;
+    if (document.body) ensureDock();
+    else document.addEventListener('DOMContentLoaded', ensureDock, { once: true });
+  })();
+
+  // 自研前端原型入口（虚拟滚动 + 扁平消息块 + GFM 渲染，见 ORCA_FRONTEND_SPEC.md）
+  (() => {
+    const mount = () => {
+      if (document.getElementById('orca-proto-entry')) return;
+      const link = document.createElement('a');
+      link.id = 'orca-proto-entry';
+      Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
+        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
+        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
+      link.href = new URL('./chat-proto.html', location.href).href;
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = '原型';
+      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
+    };
+    if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount, { once: true });
+  })();
+
+  // 设置入口（汇总电脑状态/用量/通知/团队/插件/画面权限）
+  (() => {
+    const mount = () => {
+      if (document.getElementById('orca-settings-entry')) return;
+      const link = document.createElement('a');
+      link.id = 'orca-settings-entry';
+      Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
+        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
+        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
+      link.href = new URL('./settings.html', location.href).href;
+      link.textContent = '设置';
+      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
+    };
+    if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount, { once: true });
+  })();
+
+  // 实时画面入口：noVNC 连接到工作电脑（链路见 GROK_VNC_LIVE.md）。
+  (() => {
+    const mount = () => {
+      if (document.getElementById('orca-screen-entry')) return;
+      const link = document.createElement('a');
+      link.id = 'orca-screen-entry';
+      Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
+        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
+        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
+      link.href = new URL('./screen.html', location.href).href + '?ws=' + encodeURIComponent(location.origin.replace(/^http/, 'ws').replace(/:(\d+)$/, ':6081'));
+      link.target = '_blank';
+      link.rel = 'noopener';
+      link.textContent = '画面';
+      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
+    };
+    if (document.body) mount();
+    else document.addEventListener('DOMContentLoaded', mount, { once: true });
+  })();
+
+  // 资料库入口：官方渲染器的侧栏不便改，这里在左下角挂一个轻量入口。
+  (() => {
+    const mount = () => {
+      if (document.getElementById('orca-library-entry')) return;
+      const link = document.createElement('a');
+      link.id = 'orca-library-entry';
+      link.href = new URL('./library.html', location.href).href;
+      link.textContent = '资料库';
+      Object.assign(link.style, {
+        position: 'fixed', left: '12px', bottom: '12px', zIndex: '999998',
+        padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
+        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
+        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none',
+      });
+      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
+    };
+    if (document.body) mount();
+    else document.addEventListener('DOMContentLoaded', mount, { once: true });
+  })();
+
+  // 主动预热登录：官方渲染器首帧就要账户信息，等业务请求触发 session() 已经太晚。
+  // 这里先跑一次（内部有 getSession 缓存，不会重复登录），拿到 token 后写 localStorage。
+  session().catch(() => {});
+
+  // 画布链接 → 消息内嵌预览。原版是在消息里挂 sand-canvas://frame 的 iframe，
+  // 我们这边给分享页加 embed=1（隐藏外壳）后同样的内嵌效果。
+  const canvasPreviewSeen = new WeakSet();
+  const decorateCanvasLinks = () => {
+    for (const link of document.querySelectorAll('a[href*="canvas-share.html"]')) {
+      if (canvasPreviewSeen.has(link)) continue;
+      const href = link.getAttribute('href') || '';
+      if (!/store=[A-Za-z0-9_-]{4,64}/.test(href)) continue;
+      canvasPreviewSeen.add(link);
+      const frame = document.createElement('iframe');
+      const src = new URL(href, location.href);
+      src.searchParams.set('embed', '1');
+      frame.src = src.href;
+      frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-pointer-lock');
+      frame.setAttribute('loading', 'lazy');
+      Object.assign(frame.style, {
+        width: '100%', maxWidth: '720px', height: '260px', display: 'block', marginTop: '8px',
+        border: '1px solid light-dark(rgba(0,0,0,.12),rgba(255,255,255,.14))',
+        borderRadius: '10px', background: 'transparent',
+      });
+      link.insertAdjacentElement('afterend', frame);
+    }
+  };
+  decorateCanvasLinks();
+  let canvasPreviewQueued = false;
+  // orca-adapter 在 <head> 里加载，此刻 document.body 还是 null；必须等 body 就绪再观察。
+  const watchCanvasLinks = () => new MutationObserver(() => {
+    if (canvasPreviewQueued) return;
+    canvasPreviewQueued = true;
+    // 不用 rAF：无头环境里没有合成帧时 rAF 可能不触发，用 setTimeout 兜底
+    setTimeout(() => { canvasPreviewQueued = false; decorateCanvasLinks(); }, 120);
+  }).observe(document.body, { childList: true, subtree: true });
+
+  if (document.body) {
+    watchCanvasLinks();
+  } else {
+    document.addEventListener('DOMContentLoaded', watchCanvasLinks, { once: true });
+  }
+
+  setInterval(mountRoutineButton, 2000);
+  setTimeout(mountRoutineButton, 1500);
+
+  // 画布（Page）：原版用 sand-canvas:// 自定义协议在侧栏打开。浏览器里我们用自建宿主
+  // （canvas-host/）渲染真机 Page 的 runtimeEsM + userModule，见 docs/CANVAS_HOST_NOTES.md。
+  // widget 选项兜底仅处理当前请求的单选，其他控件留给原生渲染器。
+  document.addEventListener('click', event => {
+    const button = event.target instanceof Element ? event.target.closest('button') : null;
+    const entryId = button?.closest('[data-entry-id]')?.dataset.entryId;
+    const pending = pendingRequests.get(entryId);
+    if (!pending || !watched || pending.chatId !== watched.chatId || pending.request.type !== 'AskUser') return;
+    const data = pending.request.data;
+    if (data?.multi_select || pending.card) return;
+    const label = button.textContent.trim();
+    if (!label || !data?.options?.some(option => option.label === label)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (pending.submitting) return;
+    pending.submitting = true;
+    rpc.respondToWidget({ agentId: watched.agentId, entryId, value: label })
+      .then(result => { if (!result?.ok) toast('选项未提交，请重试'); })
+      .catch(() => toast('选项未提交，请重试'))
+      .finally(() => { pending.submitting = false; });
+  }, true);
+
+  document.addEventListener('click', event => {
+    const link = event.target instanceof Element ? event.target.closest('a[href*="/canvas/"]') : null;
+    if (!link) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (document.getElementById('orca-canvas-sheet')) return;
+    const sheet = document.createElement('div');
+    sheet.id = 'orca-canvas-sheet';
+    Object.assign(sheet.style, { position: 'fixed', inset: '0', zIndex: 999997, background: 'rgba(0,0,0,.45)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center' });
+    const panel = document.createElement('div');
+    Object.assign(panel.style, { width: 'min(980px, 94vw)', height: 'min(760px, 88vh)', borderRadius: '14px',
+      overflow: 'hidden', background: 'light-dark(#fff,#1c1c1c)', display: 'flex', flexDirection: 'column',
+      boxShadow: '0 24px 60px rgba(0,0,0,.45)' });
+    const bar = document.createElement('div');
+    Object.assign(bar.style, { display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+      padding: '8px 12px', borderBottom: '1px solid light-dark(rgba(0,0,0,.1),rgba(255,255,255,.12))', fontSize: '13px' });
+    bar.innerHTML = '<span>页面</span>';
+    const close = document.createElement('button');
+    close.textContent = '×';
+    Object.assign(close.style, { background: 'transparent', border: '0', color: 'inherit', fontSize: '18px', cursor: 'pointer' });
+    close.onclick = () => sheet.remove();
+    bar.appendChild(close);
+    const frame = document.createElement('iframe');
+    // 带上画布的身份维度：store（哪一份页面）/ rev（哪一版）/ theme。
+    // 原版是 sand-canvas://frame/store/<store>/<frame>?theme=&rev=，浏览器里用查询参数等价表达。
+    const canvasUrl = new URL('./canvas-host/canvas-host.html', location.href);
+    const canvasLinks = [...document.querySelectorAll('a[href*="/canvas/"], iframe[src*="sand-canvas://"]')];
+    const lastCanvas = canvasLinks[canvasLinks.length - 1];
+    const canvasRef = lastCanvas
+      ? (lastCanvas.getAttribute('href') || lastCanvas.getAttribute('src') || '')
+      : '';
+    const storeMatch = canvasRef.match(/\/canvas\/([A-Za-z0-9_-]{8,})/) || canvasRef.match(/\/store\/([A-Za-z0-9_-]{8,})/);
+    if (storeMatch) canvasUrl.searchParams.set('store', storeMatch[1]);
+    canvasUrl.searchParams.set('theme', matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    frame.src = canvasUrl.href;
+    Object.assign(frame.style, { flex: '1', width: '100%', border: '0', background: 'transparent' });
+    panel.append(bar, frame);
+    // 指针通道：画布 iframe 里 captures 到的 pointer 位置（iframe 视口坐标）→ 在宿主层画原版那种
+    // 真机光标；收到 null（指针离开画布）就隐藏。原版由 sand-canvas:// 主进程做同一件事。
+    const cursorLayer = document.createElement('div');
+    Object.assign(cursorLayer.style, { position: 'absolute', inset: '0', pointerEvents: 'none', zIndex: '2' });
+    const cursor = document.createElement('div');
+    Object.assign(cursor.style, {
+      position: 'absolute', left: '0', top: '0', width: '13px', height: '13px', display: 'none',
+      background: 'light-dark(#1c1c1c,#f5f5f5)',
+      clipPath: 'polygon(0 0, 0 76%, 26% 58%, 45% 100%, 66% 91%, 47% 51%, 82% 51%)',
+      filter: 'drop-shadow(0 1px 2px rgba(0,0,0,.45))',
+    });
+    cursorLayer.appendChild(cursor);
+    Object.assign(panel.style, { position: 'relative' });
+    panel.appendChild(cursorLayer);
+    const onCanvasPointer = (event) => {
+      if (event.source !== frame.contentWindow) return;
+      const data = event.data;
+      if (!data || data.type !== 'sand-canvas-frame-pointer') return;
+      const at = data.at;
+      if (!at || typeof at.x !== 'number' || typeof at.y !== 'number') {
+        cursor.style.display = 'none';
+        return;
+      }
+      const frameRect = frame.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      const x = frameRect.left - panelRect.left + at.x;
+      const y = frameRect.top - panelRect.top + at.y;
+      if (x < 0 || y < 0 || x > panelRect.width || y > panelRect.height) {
+        cursor.style.display = 'none';
+        return;
+      }
+      cursor.style.display = 'block';
+      cursor.style.transform = `translate(${x - 1}px, ${y - 1}px)`;
+    };
+    addEventListener('message', onCanvasPointer);
+    const detachCanvas = sheet.remove.bind(sheet);
+    sheet.remove = () => { removeEventListener('message', onCanvasPointer); detachCanvas(); };
+    sheet.appendChild(panel);
+    sheet.addEventListener('click', e => { if (e.target === sheet) sheet.remove(); });
+    document.body.appendChild(sheet);
+  }, true);
+
+  document.addEventListener('contextmenu', event => {
+    const row = event.target instanceof Element ? event.target.closest('[data-shell-region="sidebar"] [data-agent-id]') : null;
+    if (!row) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rowId = row.dataset.agentId;
+    const title = (row.getAttribute('aria-label') || row.textContent || '').trim().slice(0, 24);
+    showOrcaMenu(event.clientX, event.clientY, rowId, title);
+  }, true);
+
+  // 旧的「拦截渲染层确认按钮」逻辑已移除：现在删除由自定义右键菜单 + confirmDialog 驱动。
+
+
+  window.orcaRenderer = {
+    rpc,
+    request: json,
+    async memoryFacts(agentId) {
+      const botId = agents.get(agentId)?.bot?.id;
+      if (!botId) return [];
+      const { entities } = await json('/api/memory?bot_id=' + encodeURIComponent(botId));
+      return entities.map(entity => ({
+        factId: entity.scope + ':' + entity.name,
+        text: (entity.scope === 'bot' ? '助手记忆' : '个人背景') + ' · ' +
+          entity.name + ' · ' + entity.observations.join('；'),
+        learnedAtMs: Date.parse(entity.updatedAt) || 0,
+      }));
+    },
+    activeChat: () => watched ? agents.get(watched.agentId)?.chat : null,
+    subscribe(listener) { push.add(listener); return () => push.delete(listener); },
+    getTheme: () => localStorage.getItem(themeKey) ?? 'dark',
+    setTheme: preference => localStorage.setItem(themeKey, preference),
+    async account() {
+      const { user } = await session();
+      return { id: String(user.id), email: user.email, name: user.name };
+    },
+    async openComputer(agentId, mode) {
+      await session();
+      const chat = agents.get(agentId)?.chat;
+      if (!chat) return null;
+      const endpoint = url('/api/control');
+      endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+      endpoint.search = new URLSearchParams({ token, chat_id: chat.id, target: 'browser', mode });
+      const requests = watched?.chatId === chat.id ? [...watched.requests.values()] : [];
+      const takeovers = requests.filter(r => r.type === 'Takeover' && r.data?.target === 'browser');
+      const handoff = takeovers.find(r => r.id === selectedHandoff) ?? (takeovers.length === 1 ? takeovers[0] : null);
+      if (handoff) endpoint.searchParams.set('request_id', handoff.id);
+      const socket = new WebSocket(endpoint);
+      socket.handoffId = mode === 'control' ? handoff?.id : undefined;
+      return socket;
+    },
+    async readText(path) {
+      const response = await file(path);
+      if (!response) return null;
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const limit = 1_048_576;
+      return { kind: 'text', text: new TextDecoder().decode(bytes.subarray(0, limit)), bytes: bytes.length, truncated: bytes.length > limit };
+    },
+    async resolveImage(path) {
+      const response = await file(path);
+      const type = response?.headers.get('Content-Type')?.split(';')[0];
+      if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif'].includes(type)) return null;
+      const blob = await response.blob();
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve({ kind: 'image', src: reader.result, width: null, height: null });
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+    },
+    async readBytes(path, limit = Infinity) {
+      const response = await file(path);
+      if (!response) return null;
+      let bytes = new Uint8Array(await response.arrayBuffer());
+      const meta = { size: bytes.length, resolvedName: fileNames.get(path) };
+      if (meta.size > limit) return { kind: 'too-large', ...meta };
+      if (/^text\/csv\b/i.test(response.headers.get('Content-Type') ?? '') &&
+          !(bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191)) {
+        // The renderer's spreadsheet engine otherwise interprets UTF-8 as a legacy code page.
+        try {
+          new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          const marked = new Uint8Array(bytes.length + 3);
+          marked.set([239, 187, 191]);
+          marked.set(bytes, 3);
+          bytes = marked;
+        } catch { /* let the viewer detect other encodings */ }
+      }
+      return { kind: 'bytes', bytes, ...meta };
+    },
+    async stage(filename, bytes) {
+      const form = new FormData();
+      form.append('file', new Blob([bytes]), filename);
+      const upload = await json('/api/uploads', 'POST', form);
+      const path = filePath(upload);
+      fileNames.set(path, upload.name);
+      return { path, filename: upload.name, size: upload.size };
+    },
+    download,
+  };
+})();

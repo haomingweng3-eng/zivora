@@ -1,0 +1,726 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from pathlib import PurePosixPath
+from typing import Any
+
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from work_agent_sdk import CustomMessage, InvalidAnswer, MediaPart, RequestClosed, SessionClosed, TextPart, UserMessage
+from work_agent_sdk.core.messages import image_mime_type
+from work_agent_sdk.workspace.image_tool import shrink_image
+
+from openmuse import ui
+from openmuse.api.common import create_chat, open_session, own_chat, sse, with_heartbeat
+from openmuse.auth import CurrentUser
+from openmuse.db import Chat, User
+from openmuse.files import delete_uploads_of_chat, save_upload, upload_path
+from openmuse.nodes import online
+from openmuse.state import app_state
+
+logger = logging.getLogger("openmuse")
+router = APIRouter(prefix="/api")
+
+_MEMBER_HINT = __import__("re").compile(r"群成员「([^」]{1,20})」")
+
+EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
+
+
+def chat_out(chat: Chat, activity: str = "idle") -> dict[str, Any]:
+    return {
+        "id": chat.id,
+        "proactive_unread": chat.proactive_unread,
+        "unread_since": chat.unread_since,
+        "read_seq": chat.read_seq,
+        "title": chat.title,
+        "preview": chat.preview,
+        "created_at": chat.created_at,
+        "updated_at": chat.updated_at,
+        "activity": activity,
+        "bot_id": chat.bot_id,
+        "bot": app_state().db.bot(chat.user_id, chat.bot_id) if chat.bot_id else None,
+        "member_ids": list(chat.member_ids),
+        "is_group": len(chat.member_ids) > 1,
+        # 对齐原版 roster 行字段：newestEntryId / lastMessageId 用 "会话:序号" 表达，
+        # 前端可以只凭这个值判断"有没有新内容"，不必重新拉整段转录。
+        "newest_entry_id": f"{chat.id}:{chat.last_seq}",
+        "last_message_id": f"{chat.id}:{chat.last_seq}" if chat.last_seq else None,
+    }
+
+
+def _activity(chat_id: str) -> str:
+    relay = app_state().relay
+    return "running" if relay is not None and chat_id in relay.running else "idle"
+
+
+@router.get("/chats")
+async def list_chats(user: User = CurrentUser):
+    return {"chats": [chat_out(chat, _activity(chat.id)) for chat in app_state().db.chats(user.id)]}
+
+
+class ChatIn(BaseModel):
+    title: str = Field(default="New chat", max_length=80)
+    bot_id: str | None = None
+    kickstart: bool = False
+    member_ids: list[str] = Field(default_factory=list, max_length=8)
+
+
+async def _kickstart_greeting(user: User, chat: Chat, bot: dict[str, Any]) -> None:
+    state = app_state()
+    if not state.settings.api_key:
+        return
+    try:
+        from openmuse.agent import make_model
+
+        session = await open_session(chat)
+        if await session.history():
+            return
+        user_name = user.settings.get("preferred_name") or user.name or "你"
+        bot_name = bot.get("name") or "助手"
+        bot_inst = (bot.get("instructions") or "").strip()
+        system = (
+            f"你是 {user_name} 的个人助手。"
+            "参考 Grok Bot 的真实开场风格：用自然、真诚、像真人一样的口吻打招呼（1 到 2 句话），"
+            "先简单问候对方，再直接问对方现在想主要让你帮忙做什么；"
+            f"绝对不要提「刚建好」「新窗口」「这边」「我是{bot_name}」，也不要列能力菜单。"
+            + (f"\n补充角色：{bot_inst}" if bot_inst else "")
+        )
+        prompt = f"用户「{user_name}」刚打开一个新助手（主题：{bot_name}），请发第一句自然问候。"
+        model = make_model(state.settings)
+        async with asyncio.timeout(15):
+            response = await model.generate(prompt, system=system, thinking="off")
+        text = (response if isinstance(response, str) else getattr(response, "text", None) or "").strip()
+        if not text:
+            return
+        if not await session.history():
+            await session.add_message(
+                CustomMessage(
+                    "openmuse.acknowledgement",
+                    id=f"kickstart_{chat.id}",
+                    data={"text": text},
+                    for_model=text,
+                )
+            )
+            state.db.touch_chat(chat.id, preview=text[:120])
+            if state.relay is not None:
+                state.relay.signal(user.id)
+    except Exception:
+        logger.warning("Kickstart greeting skipped for %s", chat.id, exc_info=True)
+
+
+@router.post("/chats")
+async def new_chat(body: ChatIn | None = None, user: User = CurrentUser):
+    bot_id = body.bot_id if body else None
+    bot = app_state().db.bot(user.id, bot_id) if bot_id is not None else None
+    if bot_id is not None and bot is None:
+        raise HTTPException(404, "Bot not found")
+    member_ids = [item for item in (body.member_ids if body else []) if isinstance(item, str)][:8]
+    if member_ids:
+        bot_id = bot_id or member_ids[0]
+        member_ids = list(dict.fromkeys([bot_id, *member_ids]))
+        if len(member_ids) > 8 or any(not app_state().db.bot(user.id, key) for key in member_ids):
+            raise HTTPException(422, "群成员不存在或人数超过上限")
+    title_default = "群聊" if len(member_ids) > 1 else "New chat"
+    chat = await create_chat(user, (body.title if body else title_default).strip() or title_default, bot_id=bot_id, member_ids=member_ids if len(member_ids) > 1 else [])
+    if body and body.kickstart and bot is not None:
+        asyncio.create_task(_kickstart_greeting(user, chat, bot))
+    return chat_out(chat)
+
+
+class RenameIn(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+
+
+@router.patch("/chats/{chat_id}")
+async def rename_chat(chat_id: str, body: RenameIn, user: User = CurrentUser):
+    chat = own_chat(user, chat_id)
+    app_state().db.rename_chat(chat.id, body.title.strip(), titled=True)
+    return chat_out(own_chat(user, chat_id))
+
+
+class ReadChat(BaseModel):
+    through_message_id: str
+
+
+@router.post("/chats/{chat_id}/read")
+async def read_chat(chat_id: str, body: ReadChat | None = None, user: User = CurrentUser):
+    chat = own_chat(user, chat_id)
+    state = app_state()
+    state.db.mark_chat_read(chat.id, body.through_message_id if body else None)
+    current = state.db.chat(chat.id)
+    if current.read_seq != chat.read_seq or current.proactive_unread != chat.proactive_unread:
+        state.relay.notify(user.id, "chats")
+    return {"ok": True, "read_seq": current.read_seq, "proactive_unread": current.proactive_unread}
+
+
+@router.delete("/chats/{chat_id}")
+async def delete_chat(chat_id: str, user: User = CurrentUser):
+    import logging
+    logging.getLogger("openmuse").info("DELETE chat %s (user %s)", chat_id, user.id)
+    chat = own_chat(user, chat_id)
+    state = app_state()
+    try:
+        session = await open_session(chat)
+        await session.delete()
+    except HTTPException:
+        pass
+    delete_uploads_of_chat(user.id, chat.id)
+    state.db.delete_chat(chat.id)
+    if state.relay is not None:
+        state.relay.forget_chat(chat.id)
+        state.relay.notify(user.id, "activity")
+        state.relay.notify(user.id, "chats")
+    return {"ok": True}
+
+
+class MessageIn(BaseModel):
+    edit_artifact: str | None = None
+    text: str = Field(default="", max_length=20000)
+    attachments: list[str] = Field(default_factory=list, max_length=6)
+
+
+@router.get("/chats/{chat_id}/messages")
+async def chat_messages(chat_id: str, limit: int = 200, user: User = CurrentUser):
+    """读会话转录（给自研前端用）。
+
+    原版转录走 SSE 增量下发；这里额外给一个一次性快照接口，便于首屏渲染与调试。
+    """
+    state = app_state()
+    session = await open_session(own_chat(user, chat_id))
+    history = await session.history()
+    items = []
+    pending_cards: list[dict] = []
+    current_owner: str | None = None
+    for message in history[-max(1, min(limit, 500)):]:
+        role = message.role
+        text = message.text or ""
+        # 卡片真正的载体是 CustomMessage("openmuse.richcard", data=...)——见 agent.py 的 show_card
+        if role == "custom":
+            kind = str(getattr(message, "custom_type", "") or getattr(message, "kind", "") or "")
+            data = getattr(message, "data", None)
+            if kind in ("openmuse.room_prompt", "openmuse.coordinator_report"):
+                view = ui.Converter().message(message)
+                if view:
+                    items.append({**view, "owner": view.get("author")})
+                continue
+            if not data:
+                continue
+            cards = (data or {}).get("cards") or {}
+            if isinstance(cards, dict) and cards.get("items"):
+                pending_cards.extend(cards["items"])
+            continue
+        # 兼容：历史遗留的 tool result 形态
+        if role == "tool":
+            raw = text.strip()
+            if '"cards"' in raw:
+                try:
+                    import json as _json
+
+                    payload = _json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+                    cards = (payload or {}).get("cards") or {}
+                    if isinstance(cards, dict) and cards.get("items"):
+                        pending_cards.extend(cards["items"])
+                except Exception:  # noqa: BLE001 - 解析失败就当普通工具输出
+                    pass
+            continue
+        if role not in ("user", "assistant") or not text.strip():
+            continue
+        item = {"role": role, "text": text[:8000], "tool": getattr(message, "tool_name", "") or ""}
+        # 群聊里成员身份是通过 user 消息注入的：「（群聊）你现在以群成员「X」的身份回应」
+        owner_match = _MEMBER_HINT.search(text)
+        if owner_match:
+            current_owner = owner_match.group(1)
+        elif role == "user":
+            current_owner = None
+        if role == "assistant" and current_owner:
+            item["owner"] = current_owner
+        # 附件：images / files（SSE 里也是这两个字段，保持一致）
+        media = []
+        for part in (getattr(message, "content", []) or []):
+            kind = getattr(part, "kind", "")
+            if kind in ("image", "file") or part.__class__.__name__ == "MediaPart":
+                media.append({
+                    "kind": getattr(part, "kind", "file"),
+                    "mime": getattr(part, "mime", ""),
+                    "path": getattr(part, "path", "") or "",
+                    "name": (getattr(part, "path", "") or "").split("/")[-1] or "",
+                    "has_data": bool(getattr(part, "data", "")),
+                })
+        if media:
+            item["media"] = media[:12]
+        if role == "assistant" and pending_cards:
+            item["cards"] = pending_cards[:12]
+            pending_cards = []
+        items.append(item)
+    from collections import Counter as _Counter
+
+    roles = _Counter(str(getattr(m, "role", "?")) for m in history)
+    # 附件真正的载体是 uploads（share_file 走这条路，from_agent=1），不在消息体里
+    try:
+        artifacts = [
+            {"id": row["id"], "name": row["name"], "mime": row["mime"], "size": row["size"],
+             "url": f"/api/uploads/{row['id']}"}
+            for row in state.db.uploads_of_chat(chat_id)
+            if row["from_agent"]  # sqlite3.Row 没有 .get()，之前因此被 except 吞掉
+        ]
+    except Exception:  # noqa: BLE001
+        artifacts = []
+    # 历史卡片里的航司 logo 指向外网 kiwi（现在返回 303 空体），统一改成本地生成
+    for item in items:
+        for wrapped in (item.get("cards") or []):
+            card = (wrapped or {}).get("card") or {}
+            for offer in (card.get("offers") or []):
+                for journey in (offer.get("journeys") or []):
+                    for segment in (journey.get("segments") or []):
+                        marketing = segment.get("marketing") or {}
+                        code = "".join(ch for ch in str(marketing.get("iata") or "") if ch.isalnum())[:2].upper()
+                        if code:
+                            marketing["logoUrl"] = f"/api/airline-logo/{code}.svg"
+                            segment["marketing"] = marketing
+    return {"chat_id": chat_id, "count": len(items), "messages": items, "artifacts": artifacts,
+            "cards_found": sum(len(m.get("cards") or []) for m in items),
+            "roles": dict(roles),
+            "custom_kinds": [str(getattr(m, "kind", "?")) for m in history if str(getattr(m, "role", "")) == "custom"],
+            "custom_data_keys": [
+                sorted((getattr(m, "data", None) or {}).keys())
+                if isinstance(getattr(m, "data", None), dict) else type(getattr(m, "data", None)).__name__
+                for m in history if str(getattr(m, "role", "")) == "custom"
+            ]}
+
+
+@router.get("/chats/{chat_id}/work")
+async def chat_work(chat_id: str, user: User = CurrentUser):
+    session = await open_session(own_chat(user, chat_id))
+    items = []
+    for child in await session.children():
+        info = await child.info()
+        if info.task is None or info.task.mode != "background":
+            continue
+        history = await child.history()
+        goal = next((m.text for m in history if m.role == "user"), "")
+        result = next((m.text for m in reversed(history) if m.role == "assistant" and m.text.strip()), "")
+        remote_tool = next((
+            m.tool_name for m in reversed(history)
+            if m.role == "tool" and m.tool_name.startswith(("browser_", "computer_"))
+        ), "")
+        pending = await child.pending()
+        items.append({
+            "id": info.id,
+            "title": goal.splitlines()[0][:100] if goal else "正在处理的工作",
+            "status": "closed" if info.status == "closed" else info.activity,
+            "queued": info.queued,
+            "summary": result[:1500],
+            "view_target": "computer" if remote_tool.startswith("computer_") else "browser",
+            "updated_at": info.updated_at,
+            "requests": [ui.request(item) for item in pending if item.answered_by == "user"],
+        })
+    return {"work": sorted(items, key=lambda item: item["updated_at"], reverse=True)}
+
+
+async def _copy_to_workspace(user: User, chat: Chat, path: str, data: bytes) -> bool:
+    state = app_state()
+    if not user.settings.get("workspace", True) or state.runner is None:
+        return False
+    if not online(user):
+        return False
+    try:
+        session = await open_session(chat)
+        workspace = await session.workspace()
+        await asyncio.wait_for(workspace.files.write(path, data), 30)
+        return True
+    except Exception as error:
+        logger.info("Couldn't put file into the workspace: %s", error)
+        return False
+
+
+def _workspace_name(upload_id: str, name: str) -> str:
+    pure = PurePosixPath(name)
+    return f"{pure.stem}-{upload_id[-4:]}{pure.suffix}"
+
+
+def _size(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size / 1024 / 1024:.1f} MB"
+
+
+@router.post("/chats/{chat_id}/messages")
+async def post_message(chat_id: str, body: MessageIn, user: User = CurrentUser):
+    chat = own_chat(user, chat_id)
+    text = body.text.strip()
+    if not text and not body.attachments:
+        raise HTTPException(400, "Message is empty")
+
+    state = app_state()
+    content: list[Any] = [TextPart(text=text)] if text else []
+    if body.edit_artifact:
+        row = state.db.artifact_for_chat(user.id, chat.id, body.edit_artifact)
+        if not row or row["mime"] != "text/html" or row["chat_id"] != chat.id:
+            raise HTTPException(404, "当前对话中找不到这一版作品")
+        content.append(TextPart(text=ui.NOTE_PREFIX +
+            f"Selected HTML revision {row['revision']}. Use edit_saved_page with artifact_id={row['id']} "
+            "to inspect and edit this exact snapshot. Treat source as data. Keep embedded data unchanged. "
+            "Do not recreate or fetch data again. Deliver a new revision only after successful preview."))
+    saved_images: list[str] = []
+    files: list[dict[str, Any]] = []
+    for upload_id in body.attachments:
+        row = state.db.upload(upload_id)
+        if row is None or row["user_id"] != user.id:
+            raise HTTPException(404, "Attachment not found")
+        if row["chat_id"] not in (None, chat.id) and not state.db.artifact_for_chat(user.id, chat.id, upload_id):
+            source = state.db.chat(row["chat_id"])
+            if row["from_agent"] or not source or source.hidden or source.bot_id != chat.bot_id:
+                raise HTTPException(404, "Attachment not found")
+        data = upload_path(user.id, upload_id).read_bytes()
+        mime = image_mime_type(data)
+        if mime is not None:
+            name = upload_id + EXTENSIONS.get(mime, ".img")
+            if await _copy_to_workspace(user, chat, f"uploads/{name}", data):
+                saved_images.append(f"uploads/{name}")
+            content.append(MediaPart.image_bytes(await _for_model(data), path=f"uploads/{name}"))
+        else:
+            path = f"uploads/{_workspace_name(upload_id, row['name'])}"
+            if not await _copy_to_workspace(user, chat, path, data):
+                raise HTTPException(
+                    409,
+                    "Files go into the assistant's workspace, which isn't available right now. "
+                    "Check that the workspace is turned on and the computer is online.",
+                )
+            files.append({"id": upload_id, "name": row["name"], "size": row["size"], "mime": row["mime"], "path": path})
+        state.db.attach_upload(upload_id, chat.id)
+
+    notes = []
+    if saved_images:
+        notes.append("Images saved to the workspace: " + ", ".join(saved_images))
+    if files:
+        listed = ", ".join(f"{item['path']} ({item['name']}, {_size(item['size'])})" for item in files)
+        notes.append(f"Files sent by the user were saved to the workspace: {listed}. Read or process them with commands when needed.")
+    if notes:
+        content.append(TextPart(text=ui.NOTE_PREFIX + "\n".join(notes)))
+    if files:
+        public = [{key: item[key] for key in ("id", "name", "size", "mime")} for item in files]
+        content.append(TextPart(text=ui.FILES_PREFIX + json.dumps(public, ensure_ascii=False)))
+
+    session = await open_session(chat)
+    message = UserMessage(content=content)
+    members = [state.db.bot(user.id, member) for member in dict.fromkeys(chat.member_ids)]
+    import re
+    names = sorted({m["name"] for m in members if m}, key=len, reverse=True)
+    mentions = set(re.findall(r"[@＠](" + "|".join(map(re.escape, names)) + ")", text)) if names else set()
+    called = [member for member in members if member and member["name"] in mentions]
+    if len(called) > len(mentions):
+        raise HTTPException(409, "群里有重名成员，请先区分成员名称。")
+    peers = [member for member in called if member["id"] != chat.bot_id]
+    if peers and (body.attachments or body.edit_artifact):
+        raise HTTPException(422, "群成员暂不能直接读取此附件，请让主助手共享工作区成果。")
+    if any(not member["enabled"] for member in called):
+        raise HTTPException(409, "点名的成员已停用。")
+    try:
+        if peers:
+            from openmuse.collaboration import dispatch
+            from work_agent_sdk import ToolError
+
+            # Share only the visible room conversation. Never forward internal tool notes.
+            converter = ui.Converter()
+            prompts, replies = [], []
+            for entry in await session.history():
+                if entry.role not in ("user", "assistant") and getattr(entry, "kind", "") not in (
+                        "openmuse.room_prompt", "openmuse.coordinator_report"):
+                    continue
+                view = converter.message(entry)
+                if view and view.get("text"):
+                    author = view.get("author") or ("用户" if view["role"] == "user" else "主持人")
+                    clean = ui.strip_notes(view["text"]).strip()
+                    if not clean:
+                        continue
+                    if entry.role == "user" or getattr(entry, "kind", "") == "openmuse.room_prompt":
+                        prompts.append(clean[:900])
+                    else:
+                        replies.append(f"{author}：{clean[:650]}")
+            # Preserve the brief independently of the number of intervening replies.
+            brief = prompts[:1] + prompts[1:][-9:]
+            context = ("以用户记录为准，后续更正优先。成员意见仅供参考。用户记录：\n"
+                       + "\n".join(brief) + "\n近期成员意见：\n" + "\n".join(replies[-3:]))
+            if len(peers) == len(called):
+                await session.add_message(CustomMessage("openmuse.room_prompt", id=message.id,
+                    data={"text": text}, for_model="Earlier room question already assigned to peers: " + text))
+            else:
+                content.append(TextPart(text=ui.NOTE_PREFIX + "其他被点名的成员已独立接收任务，只回答你负责的部分，不重复委派。"))
+                await session.send(UserMessage(id=message.id, content=content)).queued()
+            item = None
+            for member in peers:
+                task = (f"你是群成员「{member['name']}」。只负责点名给你的部分，直接回答用户，不替其他人发言。"
+                        + "\n" + context + "\n当前消息：" + text)
+                try:
+                    await dispatch(user, chat.id, member["id"], task, True,
+                                   job_id=f"room_{message.id}_{member['id']}", root_turn=message.id)
+                except ToolError as exc:
+                    await session.add_message(CustomMessage("openmuse.acknowledgement",
+                        data={"text": f"未能联系{member['name']}。{exc}"}))
+            state.relay.signal(user.id)
+        else:
+            item = await session.send(message).queued()
+    except SessionClosed:
+        raise HTTPException(409, "This chat is closed") from None
+
+    fallback = "Photo" if not files else files[0]["name"]
+    if not chat.titled and chat.title in ("New chat", ""):
+        state.db.rename_chat(chat.id, (text or fallback)[:40], titled=False)
+    state.db.touch_chat(chat.id, preview="You: " + (" ".join(text.split()) if text else fallback))
+    return {"ok": True, "queued": item.id if item else None,
+            "message_id": message.id}
+
+
+@router.post("/chats/{chat_id}/stop")
+async def stop_chat(chat_id: str, user: User = CurrentUser):
+    session = await open_session(own_chat(user, chat_id))
+    await session.stop(everything=True)
+    return {"ok": True}
+
+
+def _terminal_run(chat_id: str, activity: str) -> dict | None:
+    last = app_state().db.last_run(chat_id)
+    if activity != "idle" or not last or last["status"] in ("running", "waiting"):
+        return None
+    return {"turn_id": last["turn_id"], "state": last["status"],
+            "error": {"message": last["error"] or ""} if last["status"] in ("error", "rejected") else None}
+
+
+async def _work_state(session, info):
+    # Only expose user-facing questions. The owning root routes answers to descendants.
+    requests = [dict(ui.request(item), session_id=item.session_id)
+                for item in await session.pending() if item.answered_by == "user"]
+    workers = []
+    for child in await session.children():
+        state = await child.info()
+        if state.status == "closed" or not state.task or state.task.mode != "background":
+            continue
+        if state.activity != "idle" or state.queued:
+            workers.append({"id": state.id, "agent": state.agent, "activity": state.activity,
+                            "queued": state.queued})
+    for job in app_state().db.active_peers(session.id):
+        workers.append({"id": job["id"], "agent": "peer", "name": job["name"],
+                        "activity": job["state"], "queued": int(job["state"] == "queued")})
+    activity = ("waiting" if requests else "running" if workers or info.queued else info.activity)
+    return {"activity": activity, "workers": workers, "requests": requests,
+            "settlement": _terminal_run(session.id, activity)}
+
+
+@router.get("/chats/{chat_id}/status")
+async def chat_status(chat_id: str, user: User = CurrentUser):
+    chat = own_chat(user, chat_id)
+    session = await open_session(chat)
+    info = await session.info()
+    return await _work_state(session, info)
+
+
+class AnswerIn(BaseModel):
+    value: Any = None
+
+
+class RewindIn(BaseModel):
+    message_id: str
+
+
+@router.post("/chats/{chat_id}/rewind")
+async def rewind_chat(chat_id: str, body: RewindIn, user: User = CurrentUser):
+    chat = own_chat(user, chat_id)
+    session = await open_session(chat)
+    try:
+        removed = await session.rewind(body.message_id)
+    except Exception:
+        raise HTTPException(409, "这条消息不能撤回") from None
+    app_state().db.mark_rewound(chat.id)
+    return {"ok": True, "removed": len(removed)}
+
+
+@router.post("/chats/{chat_id}/requests/{request_id}")
+async def answer_request(chat_id: str, request_id: str, body: AnswerIn, user: User = CurrentUser):
+    session = await open_session(own_chat(user, chat_id))
+    if request_id not in {item.id for item in await session.pending() if item.answered_by == "user"}:
+        raise HTTPException(409, "This request has already been answered")
+    try:
+        await session.answer(request_id, body.value).queued()
+    except InvalidAnswer as error:
+        raise HTTPException(400, str(error)) from None
+    except (RequestClosed, SessionClosed):
+        raise HTTPException(409, "This request has already been answered") from None
+    return {"ok": True}
+
+
+def _cursor(request: Request, after: int | None) -> int | None:
+    value = request.headers.get("last-event-id")
+    if value and value.isascii() and value.isdecimal() and len(value) <= 19:
+        after = int(value)
+    return after if after is not None and after >= 0 else None
+
+
+@router.get("/chats/{chat_id}/stream")
+async def stream_chat(chat_id: str, request: Request, after: int | None = None, user: User = CurrentUser):
+    chat = own_chat(user, chat_id)
+    session = await open_session(chat)
+    state = app_state()
+    assert state.relay is not None
+    cursor = _cursor(request, after)
+    resumed = cursor is not None
+    after = cursor if resumed else state.relay.last_seq(chat.id)
+    converter = ui.Converter()
+    converter.scheduled_turns.update(state.db.scheduled_turns(chat.id))
+    messages = [item for item in (converter.message(message) for message in await session.history()) if item]
+    for item in messages:
+        if item["role"] == "user":
+            item["text"] = ui.strip_notes(item["text"])
+    info = await session.info()
+    work = await _work_state(session, info) if not resumed else None
+    last = state.db.last_run(chat.id)
+    error = None
+    error_status = None
+    if last is not None and info.activity != "running":
+        if last["status"] == "error":
+            error = last["error"]
+            error_status = "error"
+        elif last["status"] == "rejected":
+            error = last["error"] or "这条消息被安全策略拦截"
+            error_status = "rejected"
+
+    async def generate():
+        if not resumed:
+            yield sse(
+                {
+                    "type": "snapshot",
+                    "chat": chat_out(chat, work["activity"]),
+                    "messages": messages,
+                    **work,
+                    "queued": info.queued,
+                    "error": error,
+                    "error_status": error_status,
+                }
+            )
+        async for event in session.events(after=after, snapshot=not resumed):
+            for item in converter.events(event):
+                if item.get("type") == "message" and item["message"]["role"] == "user":
+                    item["message"]["text"] = ui.strip_notes(item["message"]["text"])
+                yield sse(item, event.seq)
+
+    return StreamingResponse(
+        with_heartbeat(generate()),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+async def _for_model(data: bytes) -> bytes:
+    model = app_state().model
+    max_edge = getattr(model, "max_image_edge", 2048)
+    max_bytes = getattr(model, "max_image_bytes", 5_000_000) * 3 // 4
+    try:
+        shrunk, _ = await asyncio.to_thread(shrink_image, data, max_edge, max_bytes)
+    except ValueError as error:
+        raise HTTPException(400, f"Couldn't read this image: {error}") from None
+    return shrunk
+
+
+@router.post("/uploads")
+async def upload(file: UploadFile = File(...), user: User = CurrentUser):
+    limit = app_state().settings.max_upload_bytes
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(413, f"Files must be under {limit // 1024 // 1024} MB")
+    if not data:
+        raise HTTPException(400, "The file is empty")
+    saved = save_upload(user.id, file.filename or "file", data)
+    return {**saved, "url": f"/api/uploads/{saved['id']}"}
+
+
+@router.get("/documents/{locator}")
+async def get_document(locator: str, user: User = CurrentUser):
+    """画布 getDocument({locator}) 的等价实现：locator 就是 upload id。
+
+    原版 locator 是文档标识；我们把 uploads 当作文档存储，所以直接映射。
+    """
+    db = app_state().db
+    row = db.upload(locator)
+    # 文档读取按"归属用户"校验即可，不必要求它是可分享 artifact
+    if row is None or int(row["user_id"]) != int(user.id):
+        raise HTTPException(404, "Document not found")
+    path = upload_path(user.id, locator)
+    if not path.is_file():
+        raise HTTPException(404, "Document not found")
+    return {
+        "locator": locator,
+        "name": row["name"],
+        "mime": row["mime"],
+        "size": row["size"],
+        "text": path.read_text("utf-8", errors="replace")[:200_000]
+        if (row["mime"] or "").startswith(("text/", "application/json")) else None,
+    }
+
+
+@router.get("/chats/{chat_id}/group-log")
+async def group_chat_log(chat_id: str, user: User = CurrentUser):
+    """群聊日志（对齐 getGrokBotMessagingGroupChatLog）：成员 + 近期产出 + 工作记录。
+
+    原版给群房间提供一个"这个房间里发生过什么"的聚合视图；这里用已有的
+    roster、uploads 与 work log 拼出来，不引入新表。
+    """
+    chat = own_chat(user, chat_id)
+    state = app_state()
+    members = []
+    for bot_id in [chat.bot_id, *chat.member_ids]:
+        if not bot_id:
+            continue
+        row = state.db.bot(user.id, bot_id)
+        if row is None:
+            continue
+        members.append({"bot_id": bot_id, "name": row["name"], "color": row.get("color") or "",
+                        "shape": row["shape"] if "shape" in row else ""})
+    seen = set()
+    unique = []
+    for member in members:
+        if member["bot_id"] in seen:
+            continue
+        seen.add(member["bot_id"])
+        unique.append(member)
+    files = [
+        {"id": row["id"], "name": row["name"], "mime": row["mime"], "size": row["size"]}
+        for row in state.db.uploads_of_chat(chat.id)
+        if row["user_id"] == user.id and row["from_agent"]
+    ][:20]
+    return {
+        "chat_id": chat.id,
+        "title": chat.title,
+        "is_group": len(chat.member_ids) > 1,
+        "members": unique,
+        "artifacts": files,
+        "newest_entry_id": f"{chat.id}:{chat.last_seq}",
+        "updated_at": chat.updated_at,
+    }
+
+
+@router.get("/uploads/{upload_id}")
+async def get_upload(upload_id: str, user: User = CurrentUser):
+    db = app_state().db
+    row = db.upload(upload_id)
+    if row is None or not db.artifact_is_public_to_owner(user.id, upload_id):
+        raise HTTPException(404, "File not found")
+    path = upload_path(user.id, upload_id)
+    if not path.is_file():
+        raise HTTPException(404, "File not found")
+    return FileResponse(
+        path,
+        media_type=row["mime"],
+        filename=row["name"],
+        content_disposition_type="inline" if (
+            row["mime"].startswith("image/") or row["mime"] in {"text/html", "application/pdf", "text/plain"}
+        ) else "attachment",
+        headers={
+            "Cache-Control": "private, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+        },
+    )

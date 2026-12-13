@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>画布分享</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#1c1c1c;color:#f5f5f5;font:14px/1.6 system-ui}
+  body{display:flex;flex-direction:column}
+  header{flex:0 0 auto;display:flex;align-items:center;gap:12px;padding:9px 16px;
+    border-bottom:1px solid rgba(255,255,255,.1);font-size:13px;color:rgba(255,255,255,.62)}
+  header .grow{flex:1 1 auto}
+  header strong{color:#f5f5f5;font-weight:600;font-size:13px}
+  select,button{font:inherit;font-size:12px;color:#f5f5f5;background:rgba(255,255,255,.07);
+    border:1px solid rgba(255,255,255,.14);border-radius:7px;padding:3px 8px;cursor:pointer}
+  select:focus-visible,button:focus-visible{outline:1px solid rgba(255,255,255,.5);outline-offset:2px}
+  iframe{flex:1 1 auto;min-height:0;width:100%;border:0;display:block;background:transparent}
+  #error{padding:32px 16px;color:#f57;display:none}
+  body.embed header{display:none}
+</style>
+</head>
+<body>
+<header>
+  <strong id="title">画布分享</strong>
+  <span id="meta"></span>
+  <span class="grow"></span>
+  <select id="rev" hidden></select>
+  <button id="copy" type="button">复制链接</button>
+</header>
+<div id="error">这个画布地址取不到内容。</div>
+<iframe id="frame" sandbox="allow-scripts allow-same-origin allow-pointer-lock"></iframe>
+<script>
+  const q = new URLSearchParams(location.search);
+  const embed = q.get('embed') === '1';
+  const store = q.get('store') || '';
+  const theme = q.get('theme') || 'dark';
+  let rev = q.get('rev') || '';
+  const frame = document.getElementById('frame');
+  const revSelect = document.getElementById('rev');
+  const meta = document.getElementById('meta');
+  const copyBtn = document.getElementById('copy');
+
+  if (embed) document.body.classList.add('embed');
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(store)) {
+    frame.remove();
+    document.getElementById('error').style.display = 'block';
+    copyBtn.disabled = true;
+  } else {
+    document.title = '画布 · ' + store;
+    document.getElementById('title').textContent = '画布';
+    precheck().then(ok => {
+      if (ok) {
+        render();
+        loadVersions();
+      }
+    });
+  }
+
+  async function precheck() {
+    // 先探一次，把「过期」「不存在」变成人话，而不是让 iframe 白屏。
+    try {
+      const r = await fetch('/api/canvas/share/' + encodeURIComponent(store) + (rev ? '?rev=' + encodeURIComponent(rev) : ''));
+      if (r.ok) return true;
+      const box = document.getElementById('error');
+      frame.remove();
+      box.style.display = 'block';
+      box.textContent = r.status === 410 ? '这条画布链接已经过期。' : '这个画布地址取不到内容。';
+      copyBtn.disabled = true;
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  function srcFor() {
+    const src = new URL('./canvas-host/canvas-host.html', location.href);
+    src.searchParams.set('store', store);
+    src.searchParams.set('theme', theme);
+    src.searchParams.set('share', '1');
+    if (rev) src.searchParams.set('rev', rev);
+    return src.href;
+  }
+
+  function render() {
+    frame.src = srcFor();
+    meta.textContent = store + (rev ? ' · rev ' + rev : ' · 最新');
+  }
+
+  async function loadVersions() {
+    try {
+      const r = await fetch('/api/canvas/share/' + encodeURIComponent(store) + '/versions');
+      if (!r.ok) return;
+      const data = await r.json();
+      const list = Array.isArray(data.versions) ? data.versions : [];
+      if (list.length < 2) return;
+      revSelect.hidden = false;
+      revSelect.innerHTML = '';
+      for (const item of list) {
+        const opt = document.createElement('option');
+        opt.value = String(item.rev);
+        opt.textContent = 'rev ' + item.rev;
+        if (String(item.rev) === String(rev || list[0].rev)) opt.selected = true;
+        revSelect.appendChild(opt);
+      }
+      if (!rev) rev = String(list[0].rev);
+      meta.textContent = store + ' · rev ' + rev;
+      revSelect.addEventListener('change', () => {
+        rev = revSelect.value;
+        render();
+        history.replaceState(null, '', '?store=' + encodeURIComponent(store) + '&theme=' + theme + '&rev=' + rev);
+      });
+    } catch {}
+  }
+
+  copyBtn.addEventListener('click', async () => {
+    const url = location.href;
+    try {
+      await navigator.clipboard.writeText(url);
+      copyBtn.textContent = '已复制';
+    } catch {
+      copyBtn.textContent = '复制失败';
+    }
+    setTimeout(() => { copyBtn.textContent = '复制链接'; }, 1500);
+  });
+</script>
+</body>
+</html>

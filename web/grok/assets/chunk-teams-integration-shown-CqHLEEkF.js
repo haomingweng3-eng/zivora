@@ -1,0 +1,3 @@
+!function(t){try{var e="undefined"!=typeof window?window:"undefined"!=typeof global?global:"undefined"!=typeof globalThis?globalThis:"undefined"!=typeof self?self:{},n="Error\n    at "+t+":1:1";e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[n]="624737e8-a675-4550-a3a2-076fbb5fa4e1",e._sentryDebugIdIdentifier="sentry-dbid-624737e8-a675-4550-a3a2-076fbb5fa4e1"}catch(e){}}(import.meta.url);
+import{it as e}from"./index.eager-vendor-Dzw_gZrq.js";import{Pv as t,_W as n}from"./index.eager-platform-CHgfojr3.js";var r=e();function i(){let e=(0,r.c)(1),i;return e[0]===Symbol.for(`react.memo_cache_sentinel`)?(i=[`grok_bot_team_integration_enabled`],e[0]=i):i=e[0],t(i),n()}export{i as t};
+//# debugId=624737e8-a675-4550-a3a2-076fbb5fa4e1

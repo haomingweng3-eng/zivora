@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>设置</title>
+<style>
+  html,body{margin:0;min-height:100%;background:#1c1c1c;color:#f5f5f5;font:14px/1.6 system-ui}
+  header{padding:14px 20px 10px;border-bottom:1px solid rgba(255,255,255,.1)}
+  h1{margin:0;font-size:17px;font-weight:600}
+  main{padding:16px 20px 48px;max-width:820px}
+  section{margin-bottom:26px}
+  h2{font-size:13px;font-weight:600;color:rgba(255,255,255,.55);margin:0 0 8px}
+  .row{display:flex;justify-content:space-between;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.07);font-size:13px}
+  .row .k{color:rgba(255,255,255,.62)}
+  .row .v{font-variant-numeric:tabular-nums}
+  .tag{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;background:rgba(255,255,255,.1)}
+  .tag[data-s=ready]{background:rgba(62,207,142,.2);color:#3ecf8e}
+  .tag[data-s=unavailable]{background:rgba(255,92,92,.18);color:#ff8080}
+  .tag[data-s=suspended]{background:rgba(232,193,74,.18);color:#e8c14a}
+  .muted{color:rgba(255,255,255,.4);font-size:12px}
+</style>
+</head>
+<body>
+<header><h1>设置</h1></header>
+<main>
+  <section><h2>工作电脑</h2><div id="computer" class="muted">读取中…</div></section>
+  <section><h2>用量</h2><div id="usage" class="muted">读取中…</div></section>
+  <section><h2>通知</h2><div id="notify" class="muted">读取中…</div></section>
+  <section><h2>团队</h2><div id="teams" class="muted">读取中…</div></section>
+  <section><h2>插件</h2><div id="plugins" class="muted">读取中…</div></section>
+  <section><h2>团队 MCP 白名单</h2><div id="allowlist" class="muted">读取中…</div>
+    <div style="margin-top:8px;display:flex;gap:8px">
+      <input id="allow-input" placeholder="连接器 slug，如 github" style="flex:1;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:inherit;font:inherit">
+      <button id="allow-add" type="button" style="font:inherit;padding:6px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:inherit;cursor:pointer">加入</button>
+    </div>
+  </section>
+  <section><h2>当前作用域</h2><div id="scope" class="muted">读取中…</div></section>
+  <section><h2>实时画面</h2><div id="screen" class="muted">读取中…</div></section>
+</main>
+<script>
+  let token = sessionStorage.getItem('orca.next.token') || localStorage.getItem('orca.cached.token') || '';
+  async function ensure() {
+    if (token) return true;
+    const r = await fetch('/api/auth/demo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (!r.ok) return false;
+    const d = await r.json(); token = d.token || '';
+    if (token) { sessionStorage.setItem('orca.next.token', token); localStorage.setItem('orca.cached.token', token); }
+    return !!token;
+  }
+  const H = () => ({ Authorization: 'Bearer ' + token });
+  const get = async (u) => { try { const r = await fetch(u, { headers: H() }); return r.ok ? await r.json() : null; } catch { return null; } };
+  const row = (k, v) => `<div class="row"><span class="k">${k}</span><span class="v">${v}</span></div>`;
+
+  (async () => {
+    if (!(await ensure())) { document.querySelectorAll('.muted').forEach(e => e.textContent = '需要登录'); return; }
+    const [c, u, n, t, p, s] = await Promise.all([
+      get('/computer/state'), get('/api/usage'), get('/api/me/notifications'),
+      get('/api/teams'), get('/api/plugins'), get('/api/screen/state'),
+    ]);
+    if (c) document.getElementById('computer').innerHTML =
+      row('状态', `<span class="tag" data-s="${c.state}">${c.label}</span>`);
+    if (u) {
+      const tot = u.totals || {};
+      document.getElementById('usage').innerHTML =
+        row('会话', tot.chats ?? 0) + row('步数', tot.steps ?? 0) +
+        row('输入 token', (tot.input_tokens ?? 0).toLocaleString()) +
+        row('输出 token', (tot.output_tokens ?? 0).toLocaleString()) +
+        (u.by_bot || []).slice(0, 4).map(b => row(b.name, `${b.chats} 会话 · ${b.steps} 步`)).join('');
+    }
+    if (n) document.getElementById('notify').innerHTML =
+      row('提示音', n.sound) + row('静音 Bot', (n.muted_bots || []).length ? n.muted_bots.join('、') : '无') + row('桌面通知', n.desktop ? '开' : '关');
+    if (t) document.getElementById('teams').innerHTML =
+      (t.teams || []).length ? t.teams.map(x => row(x.name, `${x.my_role} · ${x.members} 人`)).join('') : row('团队', '还没有');
+    if (p) document.getElementById('plugins').innerHTML =
+      (p.plugins || []).length ? p.plugins.map(x => row(x.name, x.published ? '已发布' : '未发布')).join('') : row('插件', '还没有');
+    // 团队白名单
+    const team = (t && t.teams && t.teams[0]) || null;
+    if (team) {
+      const al = await get(`/api/teams/${team.id}/allowlist`);
+      const box = document.getElementById('allowlist');
+      const list = (al && al.allowed) || [];
+      box.innerHTML = list.length
+        ? list.map(x => `<div class="row"><span class="k">${x}</span><span class="v">已允许</span></div>`).join('')
+        : '（白名单为空，所有连接器都不可用）';
+      document.getElementById('allow-add').onclick = async () => {
+        const input = document.getElementById('allow-input');
+        const slug = input.value.trim();
+        if (!slug) return;
+        await fetch(`/api/teams/${team.id}/allowlist?connector_slug=${encodeURIComponent(slug)}&allowed=true`, { method: 'POST', headers: H() });
+        input.value = '';
+        location.reload();
+      };
+    }
+    // 当前作用域（个人/团队切换）
+    const scopeBox = document.getElementById('scope');
+    const scopeState = n.scope || 'personal';
+    scopeBox.innerHTML = `<div class="row"><span class="k">当前</span><span class="v">${scopeState}</span></div>`;
+    if (team) {
+      const btn = document.createElement('button');
+      btn.textContent = scopeState === 'personal' ? `切到 ${team.name}` : '切回个人';
+      btn.style.cssText = 'font:inherit;font-size:12px;margin-top:8px;padding:5px 12px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:inherit;cursor:pointer';
+      btn.onclick = async () => {
+        await fetch('/api/me/active-scope', {
+          method: 'POST', headers: { ...H(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ team_id: scopeState === 'personal' ? team.id : null }),
+        });
+        location.reload();
+      };
+      scopeBox.appendChild(btn);
+    }
+    if (s) document.getElementById('screen').innerHTML =
+      row('模式', s.view_only ? '只读' : '可操作') + row('说明', s.reason || '已开启操作');
+  })();
+</script>
+</body>
+</html>

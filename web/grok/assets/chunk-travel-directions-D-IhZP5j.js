@@ -1,0 +1,3 @@
+!function(t){try{var e="undefined"!=typeof window?window:"undefined"!=typeof global?global:"undefined"!=typeof globalThis?globalThis:"undefined"!=typeof self?self:{},n="Error\n    at "+t+":1:1";e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[n]="33a0e443-567b-46b6-9f7e-adc52e08d777",e._sentryDebugIdIdentifier="sentry-dbid-33a0e443-567b-46b6-9f7e-adc52e08d777"}catch(e){}}(import.meta.url);
+function e(e,t){if(t===`darwin`)return`maps://?daddr=${typeof e==`string`?encodeURIComponent(e):`${e.latitude},${e.longitude}`}`}function t(e,t){if(t===`darwin`)return`maps://?q=${encodeURIComponent(e)}`}export{t as n,e as t};
+//# debugId=33a0e443-567b-46b6-9f7e-adc52e08d777

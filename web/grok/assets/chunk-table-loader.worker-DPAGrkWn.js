@@ -1,0 +1,3 @@
+!function(t){try{var e="undefined"!=typeof window?window:"undefined"!=typeof global?global:"undefined"!=typeof globalThis?globalThis:"undefined"!=typeof self?self:{},n="Error\n    at "+t+":1:1";e._sentryDebugIds=e._sentryDebugIds||{},e._sentryDebugIds[n]="91adb2aa-e2de-4e44-b7ec-17c71f7660ec",e._sentryDebugIdIdentifier="sentry-dbid-91adb2aa-e2de-4e44-b7ec-17c71f7660ec"}catch(e){}}(import.meta.url);
+import{n as e}from"./chunk-table-sheets-DAp_LpQR.js";import{Wx as t}from"./index.eager-common-DkzlrObW.js";var n=t(()=>import(`./chunk-xlsx-zHa97828.js`),[],import.meta.url);self.onmessage=async t=>{self.postMessage(await e(n,t.data))};
+//# debugId=91adb2aa-e2de-4e44-b7ec-17c71f7660ec
