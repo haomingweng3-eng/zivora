@@ -23,7 +23,7 @@
     choices.set(message.id, state);
     if (choices.size > 100) choices.delete(choices.keys().next().value);
     const heads = table.createTHead().insertRow();
-    heads.append(el('th','方案'));
+    heads.append(el('th','指标'));
     const buttons = options.map((option, i) => {
       const cell = el('th');
       const button = el('button', option.name);
@@ -53,7 +53,7 @@
         for (const row of table.rows) row.cells[i+1].classList.toggle('chosen',state.selected.has(i));
       });
       action.disabled = !state.selected.size;
-      status.textContent = state.selected.size ? '已选 ' + state.selected.size + ' 个方案' : '点选方案，可继续追问';
+      status.textContent = state.selected.size ? '已选 ' + state.selected.size + ' 项 · '+[...state.selected].map(i=>options[i].name).join('、') : '选择一项继续追问';
     }
     filter.hidden = !body.querySelector('[data-same=true]') || !body.querySelector('[data-same=false]');
     filter.onclick = () => { state.diff = !state.diff; render(); };
@@ -63,6 +63,17 @@
     footer.append(status,action);
     scroll.append(table);
     card.append(header,scroll,footer);
+    // Only compare like units. Keep qualitative and mixed cells in the table.
+    const series=criteria.flatMap((name,i)=>{
+      const cells=options.map(o=>String(o.values[i]).trim().match(/^([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*([%人次件元份台公里千克小时分钟天米个万亿度℃]*|[a-zA-Z]{1,4})$/));
+      if(cells.some(c=>!c || c[2]!==cells[0][2]))return [];
+      return [{name,unit:cells[0][2],values:cells.map(c=>Number(c[1].replaceAll(',','')))}];
+    });
+    if(series.length && options.length>1 && options.length<=20) {
+      import('./viz/plot.js').then(({plot})=>{
+        if(card.isConnected)plot(card,{title,series,labels:options.map(o=>o.name)},i=>buttons[i].click());
+      }).catch(()=>{});
+    }
     render();
     return card;
   }
@@ -155,7 +166,18 @@
   function sync(watched, insertDraft, avatar) {
     syncInsets();
     if (avatar?.face) syncPet(avatar);
-    else schedulePetSync();
+    const title=document.querySelector('.sand-chat-header__identity');
+    if (title && avatar?.face) {
+      const label=ZivoraSpec.labels[avatar.face]||'';
+      if(title.dataset.activity!==label)title.dataset.activity=label;
+    }
+    const log=document.querySelector('.sand-virtual-transcript__inner');
+    if (log && watched?.chatId && log.dataset.conversation!==watched.chatId) {
+      log.dataset.conversation=watched.chatId;
+      if(!matchMedia('(prefers-reduced-motion: reduce)').matches)
+        log.animate([{opacity:.3,translate:'0 6px'},{opacity:1,translate:'0 0'}],{duration:220,easing:'ease-out'});
+    }
+    if(!avatar?.face) schedulePetSync();
     const header = document.querySelector('.sand-agents-sidebar__header');
     if (header && !header.querySelector('.z-brand')) {
       const brand = el('div','Zivora','z-brand');
