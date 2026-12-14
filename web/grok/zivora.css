@@ -215,3 +215,36 @@
  .sand-agent-item .sand-agent-item__avatar-disc:has(.z-actor){overflow:visible!important}
  .sand-virtual-transcript__inner .z-compare footer button:hover{color:var(--z-paper);opacity:.87}
 }
+
+/* A read-only browser surface stays alongside the conversation. */
+:root {--z-work-width:clamp(410px,38vw,820px)}
+body:has(.z-workspace) main.sand-chat{margin-right:var(--z-work-width)!important;min-width:0}
+body:has(.z-workspace) .sand-chat-header__controls button[aria-expanded=true]{background:var(--z-soft);color:var(--z-tint)}
+.z-workspace{position:fixed;inset:0 0 0 auto;width:var(--z-work-width);z-index:14;box-sizing:border-box;background:var(--z-rail);border-left:1px solid var(--z-line);color:var(--z-ink);font:14px/1.5 XVF,"PingFang SC",system-ui;padding:0 22px}
+.z-workspace :is(header,footer,.z-window-title){display:flex;align-items:center;justify-content:space-between;gap:10px}
+.z-workspace header{height:70px;font-size:16px;font-weight:550}
+.z-workspace button{font:inherit;background:none;border:0;cursor:pointer;color:inherit}
+.z-workspace header button{font:22px system-ui;color:var(--z-muted);width:32px;height:32px;border-radius:50%}
+.z-workspace header button:hover{background:var(--z-line)}
+.z-window{background:var(--z-surface);border-radius:15px;overflow:hidden;border:1px solid var(--z-line)}
+.z-window-title{height:40px;justify-content:flex-start!important;padding:0 14px;color:var(--z-muted);font-size:13px}
+.z-window-title span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.z-window-title i{width:7px;height:7px;background:var(--z-muted);border-radius:50%;flex:none}
+.live .z-window-title i{background:#70bf98}
+.z-window webview{display:block;width:100%;aspect-ratio:16/10;pointer-events:none}
+.z-workspace footer{padding:16px 0;color:var(--z-muted);font-size:13px}
+.z-workspace footer button{padding:8px 16px;border-radius:22px;background:var(--z-ink);color:var(--z-paper);font-weight:550}
+@media(prefers-reduced-motion:no-preference){
+ main.sand-chat{transition:margin-right .28s var(--z-ease)}
+ .z-workspace{animation:work-in .28s var(--z-ease)}
+ @keyframes work-in{from{opacity:.2;translate:20% 0}}
+}
+@media(max-width:1119px){body:has(.z-workspace) main.sand-chat{margin-right:0!important}.z-workspace{max-width:100vw;box-shadow:-8px 0 32px #0002}}
+.z-workspace{overflow:auto}
+.z-workspace nav{margin:14px 0 28px}
+.z-workspace h3{margin:0 0 8px;font-size:13px;font-weight:500;color:var(--z-muted)}
+.z-workspace nav a{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;margin-inline:-12px;border-radius:12px;color:inherit;text-decoration:none;overflow-wrap:anywhere}
+.z-workspace nav a:hover{background:var(--z-line)}
+.z-workspace nav small{display:block;font-size:12px;color:var(--z-muted);margin-top:2px}
+.z-workspace .zivora-screen-hint canvas{width:58px;height:58px}
+.z-workspace .zivora-screen-hint:not([hidden]){font-size:13px!important}

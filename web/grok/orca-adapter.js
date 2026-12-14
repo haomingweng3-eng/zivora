@@ -443,6 +443,80 @@
   // The native desktop loader expects an on-demand cloud device. A paired
   // workstation can be offline indefinitely, so keep the conversation visible.
   const allowedOpen = new WeakSet();
+  let preview;
+  function closePreview() {
+    if (!preview) return;
+    const {panel,button}=preview;
+    preview=null;
+    button.removeAttribute('aria-expanded');
+    panel.remove();
+  }
+  function previewComputer(button,agentId,url,expand) {
+    const panel=document.createElement('aside');
+    panel.className='z-workspace';
+    panel.setAttribute('aria-label','工作电脑预览');
+    panel.innerHTML=`<header><span>工作电脑</span><button aria-label="关闭预览" title="关闭预览">×</button></header>
+      <section><div class="z-window"><div class="z-window-title"><i></i><span>连接中</span></div>
+      <webview></webview></div>
+      <footer><span role="status">正在连接</span><button>展开工作电脑</button></footer></section>`;
+    const screen=panel.querySelector('webview');
+    const name=panel.querySelector('.z-window-title span');
+    const status=panel.querySelector('[role=status]');
+    const action=panel.querySelector('footer button');
+    const close=panel.querySelector('header button');
+    close.onclick=()=>{closePreview();button.focus()};
+    action.onclick=()=>{closePreview();expand()};
+    screen.addEventListener('ipc-message',event=>{
+      if(event.channel!=='sand:vnc-session')return;
+      const {phase}=JSON.parse(event.args[0]);
+      const live=phase==='rfb_connect';
+      panel.classList.toggle('live',live);
+      status.textContent=live?'仅查看':'连接已中断';
+      if(!live)name.textContent='工作电脑';
+      action.textContent=live?'展开工作电脑':'重新连接';
+      action.onclick=()=>{closePreview();if(live)expand();else button.click()};
+    });
+    new MutationObserver(()=>{
+      const label=screen.dataset.orcaFrameTitle||'浏览器';
+      if(name.textContent!==label)name.textContent=label;
+      name.title=label;
+    }).observe(screen,{attributes:true,attributeFilter:['data-orca-frame-title']});
+    const sources=document.createElement('nav');
+    sources.setAttribute('aria-label','对话中的网页');
+    const unique=new Set();
+    for(const link of document.querySelectorAll('main.sand-chat .sand-message-prose a[href]')) {
+      const parsed=URL.parse(link.href);
+      if(!parsed || !['https:','http:'].includes(parsed.protocol) || parsed.username || parsed.password || unique.has(parsed.href)) continue;
+      unique.add(parsed.href);
+      const anchor=document.createElement('a');
+      anchor.target='_blank';
+      anchor.rel='noopener noreferrer';
+      anchor.href=parsed.href;
+      anchor.title=parsed.href;
+      const info=document.createElement('span');
+      info.textContent=link.innerText.trim()||parsed.hostname;
+      const host=document.createElement('small');
+      host.textContent=parsed.hostname;
+      info.append(host);
+      anchor.append(info,'↗');
+      sources.append(anchor);
+    }
+    if(unique.size){
+      const heading=document.createElement('h3');
+      heading.textContent='对话中的网页';
+      sources.prepend(heading);
+      panel.append(sources);
+    }
+    screen.setAttribute('src',url);
+    button.setAttribute('aria-expanded','true');
+    preview={button,agentId,panel};
+    document.body.append(panel);
+    close.focus({preventScroll:true});
+  }
+  document.addEventListener('keydown',e=>{
+    if(preview && e.key==='Escape' && !document.querySelector('dialog[open],:popover-open'))closePreview();
+  });
+
   document.addEventListener('click', async event => {
     const button = event.target.closest?.('button[aria-label="Bot 的电脑"]');
     if (!button || allowedOpen.has(button) || button.getAttribute('aria-pressed')==='true') return;
@@ -450,6 +524,7 @@
     if (!agentId) return;
     event.preventDefault();
     event.stopImmediatePropagation();
+    if(preview){closePreview();return}
     document.querySelector('.z-device')?.remove();
     const panel=document.createElement('aside');
     panel.className='z-device';
@@ -472,8 +547,12 @@
       if(!panel.isConnected || !button.isConnected || agentId!==(watched?.agentId ?? selectedAgentId)) {panel.remove();return}
       if(state?.vncUrl) {
         panel.remove();
-        allowedOpen.add(button);
-        try { button.click() } finally { allowedOpen.delete(button) }
+        const expand=()=>{
+          allowedOpen.add(button);
+          try { button.click() } finally { allowedOpen.delete(button) }
+        };
+        if(innerWidth<1120 || watched?.requests.has(selectedHandoff)) expand();
+        else previewComputer(button,agentId,state.vncUrl,expand);
         return;
       }
       if(!panel.matches(':popover-open'))panel.showPopover();
@@ -1105,6 +1184,7 @@
   }
 
   function syncSidebarSleeping() {
+    if(preview && (!preview.button.isConnected || preview.agentId!==(watched?.agentId ?? selectedAgentId))) closePreview();
     syncSteps();
     syncRevisions();
     syncCollection();
@@ -1684,6 +1764,7 @@
       if (card) {
         const chosen = values[0];
         if (pending.request.type === 'Takeover' && ['open','打开工作电脑'].includes(chosen)) {
+          closePreview();
           selectedHandoff = entryId;
           document.querySelector('button[aria-label="Bot 的电脑"][aria-pressed="false"]')?.click();
           return null;
@@ -2487,6 +2568,7 @@
 
 
   window.orcaRenderer = {
+    seaSpecies,
     rpc,
     request: json,
     async memoryFacts(agentId) {

@@ -99,7 +99,7 @@
         }
         if (packet.type === 'frame') {
           view.meta = packet;
-          view.node.dataset.orcaFrameTitle = packet.title ?? '';
+          if(view.node.dataset.orcaFrameTitle!==(packet.title??''))view.node.dataset.orcaFrameTitle = packet.title ?? '';
           const blank = (!packet.title && (!packet.url || packet.url === 'about:blank'));
           view.blank = blank;
           view.feedback.textContent = '';
@@ -190,8 +190,7 @@
     status.setAttribute('role','status');
     status.textContent = '工作电脑待命中 · 打开网页后将在此实时显示';
     placeholder.append(companion,status);
-    const style = window.zivoraDesktop.styleFor(agentId);
-    const asset = [ZivoraSpec.mini,...ZivoraSpec.family].find(a=>a.id===style.pet) || ZivoraSpec.mini;
+    const {asset,style} = window.orcaRenderer.seaSpecies(agentId);
     new IntersectionObserver(([entry],observer)=>{
       if (entry.isIntersecting) {
         ZivoraMotion.bind(companion,'waiting',null,asset,ZivoraSpec.palette[asset.id],false,style);
