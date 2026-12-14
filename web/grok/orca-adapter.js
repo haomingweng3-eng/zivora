@@ -427,6 +427,51 @@
       vncUrl: status.available ? screen.href : null };
   }
 
+  // The native desktop loader expects an on-demand cloud device. A paired
+  // workstation can be offline indefinitely, so keep the conversation visible.
+  const allowedOpen = new WeakSet();
+  document.addEventListener('click', async event => {
+    const button = event.target.closest?.('button[aria-label="Bot 的电脑"]');
+    if (!button || allowedOpen.has(button) || button.getAttribute('aria-pressed')==='true') return;
+    const agentId = watched?.agentId ?? selectedAgentId;
+    if (!agentId) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    document.querySelector('.z-device')?.remove();
+    const panel=document.createElement('aside');
+    panel.className='z-device';
+    panel.popover='auto';
+    panel.innerHTML='<canvas aria-hidden="true"></canvas><strong>正在连接工作电脑</strong><p role="status"></p><button>重新连接</button>';
+    const heading=panel.querySelector('strong'), note=panel.querySelector('p'), retry=panel.querySelector('button');
+    const {asset,style}=seaSpecies(agentId);
+    const draw=state=>ZivoraMotion.bind(panel.firstChild,state,null,asset,ZivoraSpec.palette[asset.id],false,style);
+    document.body.append(panel);
+    panel.addEventListener('toggle',e=>{if(e.newState==='closed')panel.remove()});
+    retry.onclick=async()=>{
+      retry.hidden=true;
+      heading.textContent='正在连接工作电脑';
+      note.textContent='';
+      const timer=setTimeout(()=>{
+        if (panel.isConnected && !panel.matches(':popover-open')) {panel.showPopover();draw('working')}
+      },240);
+      let state;
+      try { state=await computerStatus({agentId}) } catch {} finally { clearTimeout(timer) }
+      if(!panel.isConnected || !button.isConnected || agentId!==(watched?.agentId ?? selectedAgentId)) {panel.remove();return}
+      if(state?.vncUrl) {
+        panel.remove();
+        allowedOpen.add(button);
+        try { button.click() } finally { allowedOpen.delete(button) }
+        return;
+      }
+      if(!panel.matches(':popover-open'))panel.showPopover();
+      draw('blocked');
+      heading.textContent=state?'工作电脑离线':'暂时无法连接工作电脑';
+      note.textContent=state?'请在已配对的电脑上启动设备服务，然后重新连接。':'请检查网络连接后重试。';
+      retry.hidden=false;
+    };
+    retry.onclick();
+  },true);
+
   function isSilentPass(entry) {
     // 群聊里成员选择不说话时会只回 PASS；原版是不显示这条，我们同样过滤掉。
     const message = entry?.message ?? entry;
