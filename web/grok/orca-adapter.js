@@ -314,7 +314,20 @@
         source_path: path, alt: file.name } };
   }
 
+  function workSteps(messages) {
+    const turns=new Map();
+    for(const m of messages) {
+      if (!m.turn_id || m.superseded || m.role!=='assistant' || m.status!=='completed' || m.error || !m.text || m.proactive) continue;
+      if(m.stop_reason==='tool_use' && m.tool_calls?.length) {
+        if(!turns.has(m.turn_id)) turns.set(m.turn_id,[]);
+        turns.get(m.turn_id).push(m);
+      }
+    }
+    return turns;
+  }
   function transcript(snapshot, artifacts) {
+    const grouped=workSteps(snapshot.messages ?? []);
+    const folded=new Set([...grouped.values()].flatMap(steps=>steps.slice(1).map(m=>m.id)));
     const entries = [];
     const seen = new Set();
     const attach = (file, time) => {
@@ -365,7 +378,7 @@
           message: { type: 'text', content: message.data.content, cards: message.data.cards } });
         continue;
       }
-      if (message.text && ['user', 'assistant'].includes(message.role)) {
+      if (!folded.has(message.id) && message.text && ['user', 'assistant'].includes(message.role)) {
         if (message.role === 'assistant' && message.status === 'completed' && !message.error) {
           entries.push({ kind: 'send-message', id: message.id, timestampMs,
             message: { type: 'text', content: message.text },
@@ -1027,6 +1040,14 @@
     }
     const rowFor = id => document.querySelector('[data-row-key^="file-' + CSS.escape(id) + '@"]');
     for (const file of watched.artifacts) {
+      const attachment=rowFor(file.id)?.querySelector('[data-attachment-card]');
+      if (attachment && !attachment.dataset.format) {
+        const ext=file.name.split('.').pop().toUpperCase();
+        attachment.dataset.format=/^[A-Z0-9]{1,5}$/.test(ext)?ext:'FILE';
+        attachment.title=file.name;
+        const icon=attachment.querySelector('[data-variant=unknown]');
+        if(icon) icon.dataset.ext=attachment.dataset.format;
+      }
       if (file.mime === 'text/calendar' && file.size < 200000) {
         const block = rowFor(file.id)?.querySelector('.sand-message-block');
         if (block && !block.dataset.calendar) {
@@ -1061,7 +1082,30 @@
     }
   }
 
+  function syncSteps() {
+    if (!watched) return;
+    for (const steps of workSteps(watched.messages.values()).values()) {
+      const row = document.querySelector('[data-row-key^="'+CSS.escape(steps[0].id)+'@"] .sand-message-block');
+      if (!row) continue;
+      let fold=row.querySelector('.z-steps');
+      if (!fold) {
+        fold=document.createElement('details');
+        fold.className='z-steps';
+        fold.append(document.createElement('summary'),document.createElement('ol'));
+        row.append(fold);
+      }
+      if (fold.lastChild.childElementCount===steps.length && steps.every((m,i)=>fold.lastChild.children[i].textContent===m.text)) continue;
+      fold.firstChild.textContent='处理过程 · '+steps.length+' 步';
+      fold.lastChild.replaceChildren(...steps.map(m=>{
+        const item=document.createElement('li');
+        item.textContent=m.text;
+        return item;
+      }));
+    }
+  }
+
   function syncSidebarSleeping() {
+    syncSteps();
     syncRevisions();
     syncCollection();
     const mode = tideMode(watched);
