@@ -1,6 +1,12 @@
 // Runs before the installed renderer. Only the Orca loopback service receives API calls.
 (() => {
   const service = document.querySelector('meta[name="orca-api"]').content || location.origin;
+  document.addEventListener('DOMContentLoaded', () => {
+    if (window.zivoraSelection || document.querySelector('script[src*="point-chat.js"]')) return;
+    const module = document.createElement('script');
+    module.src = '/grok/point-chat.js';
+    document.head.append(module);
+  }, {once:true});
   const tokenKey = 'orca.next.token';
   const themeKey = 'orca.renderer.theme';
   const agents = new Map();
@@ -33,7 +39,7 @@
   let token = sessionStorage.getItem(tokenKey);
   let account;
   let getSession;
-  let watched;
+  let watched, selectedAgentId;
   let selectedHandoff;
   let firstChat;
   let initialSelection = false;
@@ -94,6 +100,7 @@
       }
       if (!response.ok) throw new Error('Orca account is unavailable');
       account = await response.json();
+      document.documentElement.toggleAttribute('data-no-dictation', account.dictation === false);
       subscribeAccount();
       return account;
     })().catch(error => { getSession = undefined; throw error; });
@@ -148,8 +155,20 @@
     const avatarColor = nativeColors.get(bot?.color?.toUpperCase()) ?? 'blue';
     const shape = bot?.shape ?? 'blob';
     const avatarShape = legacyShapes.get(shape) ?? shape;
+    const prior=agents.get(id)?.chat;
     agents.set(id, { chat, bot });
-    if (chat?.proactive_unread && chat?.activity !== 'running' && watched?.chatId !== chat?.id) sleepingAgents.add(id); else if (!chat?.proactive_unread) sleepingAgents.delete(id);
+    if(chat && watched?.agentId!==id){
+      if(['running','waiting'].includes(chat.activity))finished.delete(id);
+      else if(['running','waiting'].includes(prior?.activity)){
+        json(chatPath(chat.id)+'/status').then(status=>{
+          if(agents.get(id)?.chat!==chat || watched?.agentId===id)return;
+          if(status.settlement?.state==='completed'){
+            finished.add(id);
+            syncSidebarSleeping();
+          }
+        }).catch(()=>{});
+      }
+    }
     queueMicrotask(syncSidebarSleeping);
     // 字段集合对齐原版 roster 行（35 个，见 SAMPLE_roster_and_journal.json）。
     // 我们没有服务端存储概念，path/voiceId 等按原版语义给默认值。
@@ -179,14 +198,26 @@
   async function roster() {
     const [{ bots }, { chats }] = await Promise.all([json('/api/bots'), json('/api/chats')]);
     const included = new Set(chats.map(chat => chat.bot_id));
+    const demoTitle = /^(?:[a-z]+-test-\d+|工作电脑复测|路由验证群|群聊测试|记忆(?:复测2|复测-泛问|B-强制|正向对照)|C-选项卡|卡片行为对照|交互对照 \d+|回忆测试指南)$/i;
     const named = chats.filter(chat => !retiredTitles.test(chat.title) &&
       (chat.preview || bots.some(bot => bot.id === chat.bot_id && bot.name === chat.title)));
-    named.sort((a, b) =>
-      Number(b.bot_id?.startsWith('bot_guide_')) - Number(a.bot_id?.startsWith('bot_guide_')) ||
-      Number(b.proactive_unread) - Number(a.proactive_unread));
-    const visible = named;
-    firstChat = visible.find(chat => chat.preview && !chat.bot_id?.startsWith('bot_guide_') && !chat.preview.startsWith('You: ')) ??
-      visible.find(chat => chat.preview);
+    const counts=new Map();
+    for(const chat of named)counts.set(chat.title,(counts.get(chat.title)||0)+1);
+    function rank(chat){
+      if(chat.bot_id?.startsWith('bot_guide_'))return 0;
+      if(demoTitle.test(chat.title))return 5;
+      if(counts.get(chat.title)>1 && (!chat.preview || /^(嗨|嘿|你好)[，呀！]/.test(chat.preview)))return 4;
+      return chat.proactive_unread ? 1 : 2;
+    }
+    const visible=named.sort((a,b)=>rank(a)-rank(b));
+    const previous = localStorage.getItem('zivora.lastConversation');
+    const resume=visible.find(chat=>chat.id===previous);
+    if(resume && visible.indexOf(resume)>5){
+      visible.splice(visible.indexOf(resume),1);
+      visible.splice(1,0,resume);
+    }
+    firstChat = visible.find(chat=>chat.id===new URLSearchParams(location.search).get("appearance")) ?? resume ?? visible.find(chat => chat.preview && !chat.bot_id?.startsWith('bot_guide_') && !chat.preview.startsWith('You: ')) ??
+      visible.find(chat => chat.preview) ?? visible[0];
     const rows = [
       ...visible.map(chat => toAgent(chat.id, chat.title, chat, bots.find(bot => bot.id === chat.bot_id))),
       ...bots.filter(bot => !included.has(bot.id) && !retiredTitles.test(bot.name))
@@ -196,13 +227,18 @@
     return rows;
   }
 
+  document.addEventListener('click',e=>{
+    const id=e.target.closest?.('.sand-agent-item[data-agent-id]')?.dataset.agentId;
+    if(e.isTrusted && agents.get(id)?.chat) localStorage.setItem('zivora.lastConversation',id);
+  },true);
   const presentWorkspace = new MutationObserver(() => {
     if (initialSelection || !firstChat) return;
     const title = document.querySelector('button[aria-label="查看对话详情"]');
-    if (!title) {
-      const row = [...document.querySelectorAll('button[aria-label]')].find(button =>
-        button.getAttribute('aria-label') === firstChat.title);
-      row?.click();
+    if (!title || document.querySelector('[data-agent-id][aria-current="page"]')?.dataset.agentId!==firstChat.id) {
+      const row = document.querySelector('.sand-agent-item[data-agent-id="'+CSS.escape(firstChat.id)+'"]')
+        ?? document.querySelector('.sand-agent-item[data-agent-id]');
+      if(row && !row.matches('[aria-current="page"]')) row.click();
+      else if(title && row){initialSelection=true;presentWorkspace.disconnect()}
       return;
     }
     initialSelection = true;
@@ -237,9 +273,27 @@
     };
   }
 
+  function choiceSteps(steps) {
+    return steps.map(s => ({
+      prompt:s.question, options:s.options.map(label=>({label,value:label})),
+      multiSelect:s.multi_select ?? s.multi, allowCustom:true,
+    }));
+  }
+
+  function choicePicks(steps, value) {
+    // The desktop widget submits a block per question, headed by its prompt.
+    const blocks = String(value).split('\n\n');
+    if (blocks.length !== steps.length) return null;
+    const picks = blocks.map((block, i) => {
+      const [question, ...values] = block.split('\n');
+      return question === steps[i].question ? values.map(s => s.trim()).filter(Boolean) : null;
+    });
+    return picks.every(Array.isArray) ? picks : null;
+  }
+
   function requestEntry(request, chatId) {
     const { id, type, data, sensitive } = request;
-    if (!['Approval', 'AskUser', 'Takeover', 'AskForm'].includes(type)) return;
+    if (!['Approval', 'AskUser', 'Takeover', 'AskForm', 'AppAccess', 'ScreenSelection'].includes(type)) return;
     if (sensitive && type !== 'AskForm') return;
     const body = data ?? {};
     if (new URLSearchParams(location.search).has('debug'))
@@ -292,6 +346,10 @@
     ] : body.options ?? [];
     pendingRequests.set(id, { request, chatId, remember, card });
     let widget = request.widget ?? (card ? cardWidget(card) : null);
+    if (type === 'AskUser' && body.steps?.length > 1) {
+      const steps = choiceSteps(body.steps);
+      widget = {...steps[0], steps};
+    }
     if (type === 'Takeover' && body.target === 'browser') {
       const host = URL.parse(body.url)?.hostname;
       widget = { ...widget, prompt: host || '工作电脑', helpText: body.reason,
@@ -305,31 +363,67 @@
       } } };
   }
 
-  function fileEntry(file, timestampMs) {
+  function fileEntry(file, timestampMs, entryId = file.id) {
     const path = filePath(file);
     fileNames.set(path, file.name);
     // 原版 attachment 的载荷是 {url, file_name, source_path, alt}（见 SAMPLE_transcript_schema.json）
-    return { kind: 'send-message', id: 'file-' + file.id, timestampMs,
+    return { kind: 'send-message', id: 'file-' + entryId, timestampMs,
       message: { type: 'attachment', url: path, file_name: file.name,
         source_path: path, alt: file.name } };
   }
 
+  function workSteps(messages) {
+    const turns=new Map();
+    for(const m of messages) {
+      if (!m.turn_id || m.superseded || m.role!=='assistant' || m.status!=='completed' || m.error || !m.text || m.proactive) continue;
+      if(m.stop_reason==='tool_use' && m.tool_calls?.length) {
+        if(!turns.has(m.turn_id)) turns.set(m.turn_id,[]);
+        turns.get(m.turn_id).push(m);
+      }
+    }
+    return turns;
+  }
   function transcript(snapshot, artifacts) {
+    const grouped=workSteps(snapshot.messages ?? []);
+    const folded=new Set([...grouped.values()].flatMap(steps=>steps.slice(1).map(m=>m.id)));
     const entries = [];
     const seen = new Set();
-    const attach = (file, time) => {
-      if (!file?.id || !file.name || seen.has(file.id)) return;
+    const pageTurns = new Set();
+    const attach = (file, time, messageId) => {
+      if (!file?.id || !file.name) return;
+      const page = /^page_[a-f0-9]+$/.test(file.id);
+      if (seen.has(file.id) && !(page && messageId)) return;
+      if (page && !file.name.endsWith('.html')) file = {...file, name:file.name+'.html'};
       seen.add(file.id);
-      entries.push(fileEntry(file, time));
+      entries.push(fileEntry(file, time, page && messageId ? messageId : file.id));
     };
     for (const message of snapshot.messages ?? []) {
       if (message.superseded) continue;
       const timestampMs = (message.created_at ?? Date.now() / 1000) * 1000;
+      if (message.kind === 'openmuse.choice' && message.data?.skipped) {
+        entries.push({kind:'send-message', id:message.id, timestampMs, widgetDismissed:true,
+          message:{type:'widget',widget:{prompt:message.data.question,options:[]}}});
+        continue;
+      }
+      if (message.kind === 'openmuse.choice' && message.data?.steps?.length > 1) {
+        const steps = choiceSteps(message.data.steps);
+        entries.push({kind:'send-message', id:message.id, timestampMs,
+          respondedValue:message.data.steps.map(s=>[s.question,...s.answers].join('\n')).join('\n\n'),
+          message:{type:'widget',widget:{...steps[0],steps}}});
+        continue;
+      }
       if (message.kind === 'openmuse.choice' && message.data?.answers?.length) {
-        const {question, options, answers, multi} = message.data;
+        const {question, options, answers} = message.data;
+        // Completed widgets render a single label, even for multi-select.
+        const selected = answers[0];
+        if (answers.length>1) {
+          entries.push({kind:'send-message',id:message.id,timestampMs,
+            message:{type:'text',content:question+'\n'+answers.map(label=>'✓ '+label).join('\n')}});
+          continue;
+        }
         entries.push({kind: 'send-message', id: message.id, timestampMs,
-          respondedValue: multi ? JSON.stringify(answers) : answers[0],
-          message: {type: 'widget', widget: {prompt: question, multiSelect: multi,
+          respondedValue: selected,
+          message: {type: 'widget', widget: {prompt: question, multiSelect: false,
             options: options.map(label => ({label, value: label}))}}});
         continue;
       }
@@ -358,7 +452,7 @@
           message: { type: 'text', content: message.data.content, cards: message.data.cards } });
         continue;
       }
-      if (message.text && ['user', 'assistant'].includes(message.role)) {
+      if (!folded.has(message.id) && message.text && ['user', 'assistant'].includes(message.role)) {
         if (message.role === 'assistant' && message.status === 'completed' && !message.error) {
           entries.push({ kind: 'send-message', id: message.id, timestampMs,
             message: { type: 'text', content: message.text },
@@ -370,7 +464,14 @@
             ...(clientNonce && { clientNonce }) });
         }
       }
-      if (message.kind === 'openmuse.file') attach(message.data, timestampMs);
+      if (message.kind === 'openmuse.file') {
+        if (message.data?.id?.startsWith('page_') && message.turn_id) {
+          const key = message.turn_id + '/' + message.data.id;
+          if (pageTurns.has(key)) continue;
+          pageTurns.add(key);
+        }
+        attach(message.data, timestampMs, message.id);
+      }
       for (const file of message.files ?? []) attach(file, timestampMs);
       for (const image of message.images ?? []) attach({ id: image.id, name: '图片.' + (image.mime?.split('/')[1] ?? 'png') }, timestampMs);
     }
@@ -383,8 +484,9 @@
     return { entries: entries.map((entry, index) => ({ ...entry, seq: index + 1 })), nextBeforeSeq: null };
   }
 
-  async function openStream(id) {
+  async function openStream(id, current) {
     await session();
+    if (current && current !== watched) return null;
     const endpoint = url(chatPath(id) + '/stream');
     endpoint.searchParams.set('token', token);
     return new EventSource(endpoint);
@@ -418,6 +520,164 @@
     return { agentId, state: status.available ? 'running' : 'absent', browserState: status.browser,
       vncUrl: status.available ? screen.href : null };
   }
+
+  // The native desktop loader expects an on-demand cloud device. A paired
+  // workstation can be offline indefinitely, so keep the conversation visible.
+  const allowedOpen = new WeakSet();
+  let preview;
+  function closePreview() {
+    if (!preview) return;
+    const {panel,button}=preview;
+    preview=null;
+    button.removeAttribute('aria-expanded');
+    panel.remove();
+  }
+  function syncOutputs(panel) {
+    const files=watched?.artifacts ?? [];
+    const key=JSON.stringify(files.map(f=>f.id));
+    if(panel.dataset.files===key)return;
+    panel.dataset.files=key;
+    panel.querySelector('.z-outputs')?.remove();
+    if(!files.length)return;
+    const list=document.createElement('section');
+    list.className='z-outputs';
+    const title=document.createElement('h3');
+    title.textContent='对话文件';
+    list.append(title);
+    for(const file of [...files].reverse()){
+      const row=document.createElement('button');
+      row.textContent=file.name;
+      row.title='下载 '+file.name;
+      row.onclick=()=>download(filePath(file),file.name);
+      list.append(row);
+    }
+    panel.append(list);
+  }
+  function previewComputer(button,agentId,url,expand) {
+    const panel=document.createElement('aside');
+    panel.className='z-workspace';
+    panel.setAttribute('aria-label','工作电脑预览');
+    panel.innerHTML=`<header><span>工作电脑</span><button aria-label="关闭预览" title="关闭预览">×</button></header>
+      <section><div class="z-window"><div class="z-window-title"><i></i><span>浏览器</span></div>
+      <webview></webview></div>
+      <footer><span role="status">正在连接</span><button>展开</button></footer></section>`;
+    const screen=panel.querySelector('webview');
+    const name=panel.querySelector('.z-window-title span');
+    const status=panel.querySelector('[role=status]');
+    const action=panel.querySelector('footer button');
+    const close=panel.querySelector('header button');
+    close.onclick=()=>{closePreview();button.focus()};
+    action.onclick=()=>{closePreview();expand()};
+    screen.addEventListener('ipc-message',event=>{
+      if(event.channel!=='sand:vnc-session')return;
+      const {phase}=JSON.parse(event.args[0]);
+      const live=phase==='rfb_connect';
+      panel.classList.toggle('live',live);
+      status.textContent=live?'仅查看':'连接已中断';
+      if(!live)name.textContent='浏览器';
+      action.textContent=live?'展开':'重新连接';
+      action.onclick=()=>{closePreview();if(live)expand();else button.click()};
+    });
+    new MutationObserver(()=>{
+      const label=screen.dataset.orcaFrameTitle||'浏览器';
+      if(name.textContent!==label)name.textContent=label;
+      name.title=label;
+    }).observe(screen,{attributes:true,attributeFilter:['data-orca-frame-title']});
+    const sources=document.createElement('nav');
+    sources.setAttribute('aria-label','对话中的网页');
+    const unique=new Set();
+    for(const link of document.querySelectorAll('main.sand-chat .sand-message-prose a[href]')) {
+      const parsed=URL.parse(link.href);
+      if(!parsed || !['https:','http:'].includes(parsed.protocol) || parsed.username || parsed.password || unique.has(parsed.href)) continue;
+      unique.add(parsed.href);
+      const anchor=document.createElement('a');
+      anchor.target='_blank';
+      anchor.rel='noopener noreferrer';
+      anchor.href=parsed.href;
+      anchor.title=parsed.href;
+      const info=document.createElement('span');
+      info.textContent=link.innerText.trim()||parsed.hostname;
+      const host=document.createElement('small');
+      host.textContent=parsed.hostname;
+      info.append(host);
+      anchor.append(info,'↗');
+      sources.append(anchor);
+    }
+    if(unique.size){
+      const links=document.createElement('details');
+      const heading=document.createElement('summary');
+      heading.textContent='相关网页（'+unique.size+'）';
+      links.append(heading,sources);
+      panel.append(links);
+    }
+    syncOutputs(panel);
+    screen.setAttribute('src',url);
+    button.setAttribute('aria-expanded','true');
+    preview={button,agentId,panel};
+    document.body.append(panel);
+    close.focus({preventScroll:true});
+  }
+  document.addEventListener('keydown',e=>{
+    if(preview && e.key==='Escape' && !document.querySelector('dialog[open],:popover-open'))closePreview();
+  });
+
+  document.addEventListener('click', async event => {
+    const button = event.target.closest?.('button[aria-label="Bot 的电脑"]');
+    if (!button || allowedOpen.has(button) || button.getAttribute('aria-pressed')==='true') return;
+    const agentId = watched?.agentId ?? selectedAgentId;
+    if (!agentId) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if(preview){closePreview();return}
+    document.querySelector('.z-device')?.remove();
+    const panel=document.createElement('aside');
+    panel.className='z-device';
+    panel.popover='auto';
+    panel.innerHTML='<canvas aria-hidden="true"></canvas><strong>连接中</strong><p role="status"></p><button>重新连接</button>';
+    const heading=panel.querySelector('strong'), note=panel.querySelector('p'), retry=panel.querySelector('button');
+    const {asset,style}=seaSpecies(agentId);
+    const draw=state=>ZivoraMotion.bind(panel.firstChild,state,null,asset,ZivoraSpec.palette[asset.id],false,style);
+    document.body.append(panel);
+    panel.addEventListener('toggle',e=>{if(e.newState==='closed')panel.remove()});
+    retry.onclick=async()=>{
+      retry.hidden=true;
+      heading.textContent='连接中';
+      note.textContent='';
+      const timer=setTimeout(()=>{
+        if (panel.isConnected && !panel.matches(':popover-open')) {panel.showPopover();draw('working')}
+      },240);
+      let state;
+      let connection;
+      try {
+        state=await computerStatus({agentId});
+        if(!state.vncUrl) connection=(await json('/api/device')).connection;
+      } catch {} finally { clearTimeout(timer) }
+      if(!panel.isConnected || !button.isConnected || agentId!==(watched?.agentId ?? selectedAgentId)) {panel.remove();return}
+      if(state?.vncUrl) {
+        panel.remove();
+        const expand=()=>{
+          allowedOpen.add(button);
+          try { button.click() } finally { allowedOpen.delete(button) }
+        };
+        if(innerWidth<1120 || watched?.requests.has(selectedHandoff)) expand();
+        else previewComputer(button,agentId,state.vncUrl,expand);
+        return;
+      }
+      if(!panel.matches(':popover-open'))panel.showPopover();
+      draw('blocked');
+      const [title,hint]=({
+        unpaired:['工作电脑未配对','当前环境尚未连接设备。'],
+        paused:['工作电脑已暂停','恢复设备后再试。'],
+        offline:['工作电脑离线','请在已配对的电脑上启动设备服务。'],
+        online:['工作电脑在线','当前对话的浏览器不可用。']
+      })[connection] || ['无法获取设备状态','请稍后重试。'];
+      heading.textContent=title;
+      note.textContent=hint;
+      retry.textContent='刷新状态';
+      retry.hidden=false;
+    };
+    retry.onclick();
+  },true);
 
   function isSilentPass(entry) {
     // 群聊里成员选择不说话时会只回 PASS；原版是不显示这条，我们同样过滤掉。
@@ -680,25 +940,44 @@
   function setActivity(current, phase, activity) {
     if (new URLSearchParams(location.search).has('debug')) console.info('[orca] setActivity', current.phase, '->', phase, (activity && activity.text) || '');
     const wasRunning = ['thinking', 'working', 'streaming'].includes(current.phase);
-    if (wasRunning && phase === 'idle') setTimeout(() => resyncStream(current), 1200);
-    if (phase === 'working') current.lastDetail = activity;
-    else if (phase === 'thinking' && current.lastDetail) {
-      phase = 'working';
-      activity = current.lastDetail;
-    } else if (phase !== 'thinking') current.lastDetail = null;
+    if (wasRunning && phase === 'idle' && current.source?.readyState === EventSource.OPEN) {
+      const count = current.eventCount;
+      setTimeout(() => {
+        if (watched !== current || current.phase !== 'idle' || current.eventCount !== count) return;
+        const last = [...current.messages.values()].reverse().find(m => m.role === 'assistant' || m.role === 'user');
+        if (!last || last.role === 'user' || !last.text) resyncStream(current);
+      }, 1200);
+    }
     if (current.phase === phase && current.activity?._tool === activity?._tool &&
         current.activity?.textKind === activity?.textKind &&
         current.activity?.text === activity?.text) return;
-    if (wasRunning && ['completed','error','rejected'].includes(phase)) {
-      current.reaction = phase === 'completed' ? 'done' : 'blocked';
+    if ((wasRunning || current.phase === 'waiting') && ['completed','error','rejected','interrupted'].includes(phase)) {
       clearTimeout(current.reactionTimer);
-      current.reactionTimer = setTimeout(() => {
-        current.reaction = null;
-        if (watched === current) syncSidebarSleeping();
-      }, phase === 'completed' ? 1800 : 5000);
+      if(phase==='completed'){
+        finished.add(current.agentId);
+        current.reaction=null;
+        checkResult(current);
+      }else{
+        current.reaction='blocked';
+        current.reactionTimer=setTimeout(()=>{
+          current.reaction=null;
+          if(watched===current)syncSidebarSleeping();
+        },5000);
+      }
     }
-    if (['thinking','working','waiting'].includes(phase)) current.reaction = null;
+    if(['thinking','working','streaming','waiting'].includes(phase)){
+      current.reaction=null;
+      finished.delete(current.agentId);
+      clearTimeout(current.seenTimer);
+      current.seenTimer=null;
+    }
+    if(phase!=='idle' && current.phase!==undefined){
+      clearTimeout(current.listenTimer);
+      current.listening=false;
+    }
     current.phase = phase;
+    const chat=agents.get(current.agentId)?.chat;
+    if(chat)chat.activity=['thinking','working','streaming'].includes(phase)?'running':phase;
     current.activity = activity;
     const running = ['thinking', 'working', 'streaming'].includes(phase);
     const waiting = phase === 'waiting';
@@ -707,9 +986,6 @@
     const request = current.requests.values().next().value;
     const outcome = { completed: 'success', error: 'error', rejected: 'error',
       cancelled: 'cancelled', stopped: 'cancelled' }[phase];
-    if (running || waiting || watched?.agentId === current.agentId) sleepingAgents.delete(current.agentId);
-    else if (outcome === 'success') sleepingAgents.add(current.agentId);
-    syncSidebarSleeping();
     const { _tool, ...view } = activity ?? {};
     const currentActivity = activity ? {
       ...view, kind: _tool ? 'tool' : 'thinking',
@@ -742,6 +1018,7 @@
   }
 
   function settleActivity(current, data) {
+    if(data.state==='completed')current.resultTurn=data.turn_id;
     if (data.state === 'waiting') {
       setActivity(current, 'waiting');
       return;
@@ -757,6 +1034,8 @@
       setActivity(current, data.state ?? 'idle');
     }
     if (data.error || ['error', 'rejected'].includes(data.state)) {
+      if (['step_budget','time_budget'].includes(data.error?.code) ||
+          /处理步数已用完|这轮处理时间到了/.test(data.error?.message ?? '')) return; // Already reported in the brief.
       const exhausted = ['insufficient_balance', 'insufficient_quota'].includes(data.error?.code) ||
         /402 Payment Required|insufficient (balance|quota)|余额不足|额度不足/i.test(data.error?.message ?? '');
       showFailure(current, 'error-' + (data.turn_id ?? current.chatId), exhausted
@@ -788,6 +1067,7 @@
       for (const id of current.requests.keys()) if (!requests.has(id)) pendingRequests.delete(id);
       current.requests = requests;
     }
+    if(status.settlement?.state==='completed' && current.viewBoundary!=null)finished.add(current.agentId);
     if (current.requests.size || status.activity === 'waiting') setActivity(current, 'waiting');
     else if (current.workers.size) setActivity(current, 'working', workerActivity(current));
     else if (status.activity === 'running') {
@@ -814,60 +1094,109 @@
     }
   }
 
-  const sleepingAgents = new Set();
 
-  // Original silhouettes share a face scale so small marks stay legible.
-  const seaLife = [
-    ['#72d9ee', 'M8 30C3 25 5 16 11 12C17 8 26 9 30 15C34 21 34 25 37 25Q36 18 45 17Q46 24 41 27Q46 30 44 35Q37 36 34 31C27 40 14 38 8 30Z', 18,22],
-    ['#ff957b', 'M8 27C6 16 13 7 24 7S42 16 40 27C48 36 40 42 35 36Q30 45 24 37Q17 45 13 36C6 42 0 34 8 27Z',24,22],
-    ['#b7a3ff', 'M4 26C4 15 12 6 24 6S44 15 44 26Q44 30 38 30V36C38 43 31 43 31 36V31H28V39C28 46 20 46 20 39V31H17V36C17 43 10 43 10 36V30Q4 30 4 26Z',24,20],
-    ['#61dbc1', 'M3 18Q2 13 9 15L16 16Q24 5 32 16L40 15Q47 14 45 20Q40 32 28 34Q27 40 36 40Q38 44 33 44Q24 44 22 34Q8 33 3 18Z',24,23],
-    ['#ffce66', 'M20 7Q24 0 28 7L32 15L41 16Q48 17 43 24L36 30L38 39Q39 46 32 43L24 38L16 43Q9 46 10 39L12 30L5 24Q0 17 7 16L16 15Z',24,24],
-    ['#96bcff','M5 24C5 13 15 9 23 11Q28 4 33 7L32 14Q37 17 37 21L43 17Q47 15 46 21L45 25L46 31Q47 36 42 33L36 29Q32 37 21 37C13 37 5 32 5 24Z',18,23],
-  ];
-  function oceanMark(mark, id, state) {
-    if (!mark || !id) return;
-    const bot = agents.get(id)?.bot;
-    if (bot?.shape && bot.shape !== 'orb') { delete mark.dataset.seaState; return; }
-    const key = [...id].reduce((h,c) => (Math.imul(h,31)+c.charCodeAt(0))>>>0, 0);
-    const [shade, path, x, y] = seaLife[bot?.id?.startsWith('bot_guide_') ? 0 : key % seaLife.length];
-    const color = bot?.color && !['#76A9FA','#0E9886','#14B8A6','#1CC3B0'].includes(bot.color.toUpperCase()) ? bot.color : shade;
-    const signature = path + color;
-    if (!mark.dataset.seaKey) {
-      mark.style.setProperty('--z-delay', -((key % 49) / 10) + 's');
-      mark.addEventListener('pointermove', e => {
-        const bounds = mark.getBoundingClientRect();
-        mark.style.setProperty('--gaze-x', ((e.clientX - bounds.left) / bounds.width - .5) * 13 + '%');
-        mark.style.setProperty('--gaze-y', ((e.clientY - bounds.top) / bounds.height - .5) * 10 + '%');
-      });
-      mark.addEventListener('pointerleave', () => {
-        mark.style.removeProperty('--gaze-x');
-        mark.style.removeProperty('--gaze-y');
-      });
+  const seaLife = ZivoraSpec.all;
+  const finished=new Set();
+  function resultInView(current){
+    if(current!==watched || document.hidden || !document.hasFocus())return false;
+    const message=[...current.messages.values()].reverse().find(m=>m.role==='assistant' && (m.text || m.kind) && (!current.resultTurn || !m.turn_id || m.turn_id===current.resultTurn));
+    if(!message)return false;
+    const key=CSS.escape(message.id);
+    const entry=document.querySelector(`main [data-entry-id="${key}"],main [data-row-key^="${key}@"]`);
+    const box=entry?.getBoundingClientRect();
+    const bottom=document.querySelector('.sand-chat-input-dock')?.getBoundingClientRect().top || innerHeight;
+    return box && box.bottom>68 && box.top<bottom;
+  }
+  function checkResult(current){
+    if(!current || !finished.has(current.agentId))return;
+    if(!resultInView(current)){
+      clearTimeout(current.seenTimer);
+      current.seenTimer=null;
+    }else if(!current.seenTimer){
+      current.seenTimer=setTimeout(()=>{
+        current.seenTimer=null;
+        if(!resultInView(current))return;
+        finished.delete(current.agentId);
+        syncSidebarSleeping();
+      },5000);
     }
-    if (mark.dataset.seaKey !== signature) {
-      mark.dataset.seaKey = signature;
-      mark.style.setProperty('--sea-color',color);
-      const mask = body => 'url("data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'+body+'</svg>') + '")';
-      mark.style.setProperty('--sea-body', mask('<path d="'+path+'"/>'));
-      mark.style.setProperty('--sea-eyes', mask([x-4.7,x+4.7].map(cx=>'<ellipse cx="'+cx+'" cy="'+y+'" rx="2.2" ry="3.3"/>').join('')));
-      mark.style.setProperty('--sea-face', y/48*100+'%');
+  }
+  for(const type of ['focus','blur','resize'])window.addEventListener(type,()=>checkResult(watched));
+  let clickedAgent;
+  function listen(current){
+    if(!current || tideMode(current))return;
+    current.listening=true;
+    clearTimeout(current.listenTimer);
+    current.listenTimer=setTimeout(()=>{
+      current.listening=false;
+      if(watched===current)syncSidebarSleeping();
+    },8000);
+    syncSidebarSleeping();
+  }
+  function stopListening(){
+    if(!watched?.listening)return;
+    clearTimeout(watched.listenTimer);
+    watched.listening=false;
+    syncSidebarSleeping();
+  }
+  window.addEventListener('blur',stopListening);
+  window.addEventListener('pagehide',stopListening);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)stopListening()});
+  document.addEventListener('click',event=>{
+    if(!event.isTrusted)return;
+    const row=event.target.closest('.sand-agent-item[data-agent-id]');
+    if(row && row.dataset.agentId!==watched?.agentId){
+      clickedAgent=row.dataset.agentId;
+      return;
     }
-    if (mark.dataset.seaState !== state) mark.dataset.seaState = state;
+    if(row || event.target.closest('main.sand-chat,.sand-avatar-trigger__button'))listen(watched);
+  },true);
+  for(const type of ['compositionstart','input']){
+    document.addEventListener(type,event=>{
+      if(event.target.closest('.sand-prompt-shell'))listen(watched);
+    },true);
+  }
+
+
+  function seaSpecies(id) {
+    const botId=agents.get(id)?.bot?.id || agents.get(id)?.chat?.bot_id || id;
+    const key=[...botId].reduce((h,c)=>(Math.imul(h,31)+c.charCodeAt(0))>>>0,0);
+    const style=window.zivoraDesktop.styleFor(botId,id,seaLife[botId.startsWith('bot_guide_')?0:key%16].id);
+    const asset=seaLife.find(a=>a.id===style.avatar_id)||ZivoraSpec.mini;
+    return {pet:asset.id,asset,style,botId};
+  }
+  function oceanMark(mark,id,state) {
+    if (!mark || !id || mark.closest('.sand-chat-header__avatar')) return;
+    const {asset,style}=seaSpecies(id);
+    let canvas=mark.querySelector('.z-actor');
+    if (!canvas) {
+      canvas=document.createElement('canvas');
+      canvas.className='z-actor';
+      mark.append(canvas);
+    }
+    if (mark.dataset.swim!==state) mark.dataset.swim=state;
+    ZivoraMotion.bind(canvas,state==='active'?'idle':state,null,asset,ZivoraSpec.palette[asset.id],state==='idle'||state==='sleep',style);
   }
 
   // One quiet signal for the active conversation. Never echo tool text or form values.
   const tideLabels = new Map([
     ['AskUser', '等你回复'], ['Approval', '等你确认'], ['AskForm', '等你填写'], ['Takeover', '等你接管'],
+    ['ScreenSelection', '等你选择画面'], ['AppAccess', '等你授权应用'],
   ]);
   function tideMode(current) {
     if (current?.source?.readyState !== EventSource.OPEN ||
         !['thinking', 'working', 'streaming', 'waiting'].includes(current.phase)) return '';
-    if (current.requests.size) return 'waiting';
+    if (current.requests.size || current.phase==='waiting') return 'waiting';
     if (current.workers.size) return 'background';
-    return current.phase === 'waiting' ? '' : 'working';
+    return current.phase;
   }
 
+  let observedMark;
+  const markVisibility=new IntersectionObserver(entries=>{
+    for(const entry of entries) {
+      if(entry.target===observedMark) entry.target.toggleAttribute('data-in-view',entry.intersectionRatio>=.5);
+    }
+  },{threshold:.5,rootMargin:'-60px 0px -60px'});
   function syncTide(mode = tideMode(watched)) {
     const dock = document.querySelector('main.sand-chat .sand-chat-input-dock');
     if (!dock) return;
@@ -883,18 +1212,23 @@
       status.setAttribute('role', 'status');
       status.setAttribute('aria-atomic', 'true');
       // Keep the changing count outside the live region to avoid announcing every completion.
-      line.append(status, document.createElement('span'));
+      const mark=document.createElement('i');
+      mark.setAttribute('aria-hidden','true');
+      for(let i=0;i<3;i++)mark.append(document.createElement('i'));
+      line.append(mark,status,document.createElement('span'));
       dock.prepend(line);
     }
     const count = watched.requests.size || watched.workers.size;
-    let label = mode === 'background' ? '后台处理中' : '';
+    let label = mode === 'background' ? '后台处理中' : mode === 'thinking' ? '思考中' :
+      mode === 'streaming' ? '正在回复' : watched.activity?.text || '正在执行';
     if (mode === 'waiting') {
-      const type = count === 1 ? watched.requests.values().next().value.type : null;
+      const type = watched.requests.size === 1 ? watched.requests.values().next().value.type : null;
       label = tideLabels.get(type) ?? '等你处理';
     }
     const extra = count > 1 ? '· ' + count + ' 项' : '';
     if (line.dataset.mode !== mode) line.dataset.mode = mode;
-    if (line.firstChild.textContent !== label) line.firstChild.textContent = label;
+    const status=line.querySelector('[role=status]');
+    if(status.textContent!==label)status.textContent=label;
     if (line.lastChild.textContent !== extra) line.lastChild.textContent = extra;
     if (line.hidden) line.hidden = false;
   }
@@ -986,6 +1320,22 @@
     }
     const rowFor = id => document.querySelector('[data-row-key^="file-' + CSS.escape(id) + '@"]');
     for (const file of watched.artifacts) {
+      const attachment=rowFor(file.id)?.querySelector('[data-attachment-card]');
+      if (attachment && !attachment.dataset.format) {
+        const ext=file.name.split('.').pop().toUpperCase();
+        attachment.dataset.format=/^[A-Z0-9]{1,5}$/.test(ext)?ext:'FILE';
+        attachment.title=file.name;
+        const icon=attachment.querySelector('[data-variant=unknown]');
+        if(icon) icon.dataset.ext=attachment.dataset.format;
+      }
+      if (file.mime === 'text/calendar' && file.size < 200000) {
+        const block = rowFor(file.id)?.querySelector('.sand-message-block');
+        if (block && !block.dataset.calendar) {
+          block.dataset.calendar = file.id;
+          import('./calendar/event.js').then(({mount})=>mount(block,file,request,insertDraft))
+            .catch(()=>{ /* The original download remains available. */ });
+        }
+      }
       const newest = latest.get(file.series_id);
       if (!newest) continue;
       const row = rowFor(file.id);
@@ -1012,13 +1362,72 @@
     }
   }
 
+  function syncSteps() {
+    if (!watched) return;
+    for (const steps of workSteps(watched.messages.values()).values()) {
+      const row = document.querySelector('[data-row-key^="'+CSS.escape(steps[0].id)+'@"] .sand-message-block');
+      if (!row) continue;
+      let fold=row.querySelector('.z-steps');
+      if (!fold) {
+        fold=document.createElement('details');
+        fold.className='z-steps';
+        fold.append(document.createElement('summary'),document.createElement('ol'));
+        row.append(fold);
+      }
+      if (fold.lastChild.childElementCount===steps.length && steps.every((m,i)=>fold.lastChild.children[i].textContent===m.text)) continue;
+      fold.firstChild.textContent='处理过程 · '+steps.length+' 步';
+      fold.lastChild.replaceChildren(...steps.map(m=>{
+        const item=document.createElement('li');
+        item.textContent=m.text;
+        return item;
+      }));
+    }
+  }
+
+  // Opt into a deeper turn without changing queued messages or another companion.
+  const efforts = new Map();
+  function mountEffort(agentId) {
+    const anchor = document.querySelector('button[aria-label="输入框操作"],button[aria-label="Composer actions"]');
+    if (!agentId || !anchor || !account?.reasoning_effort) return;
+    let level = anchor.parentElement.querySelector('.z-reasoning-effort');
+    if (!level) {
+      level = document.createElement('select');
+      level.className = 'z-reasoning-effort';
+      level.setAttribute('aria-label','本次推理强度');
+      level.title = '自动模式从轻快开始，连续工作时转为深入。手动选择只对本次生效。';
+      if (account.reasoning_effort === 'auto') level.add(new Option('自动','auto'));
+      for(const [id,label] of [['low','轻快'],['high','深入'],['max','最强']]) level.add(new Option(label,id));
+      level.onchange = () => level.value === 'auto' ? efforts.delete(level.dataset.agent) : efforts.set(level.dataset.agent,level.value);
+      level.onkeydown = e => e.stopPropagation();
+      anchor.parentElement.append(level);
+    }
+    level.dataset.agent=agentId;
+    level.value=efforts.get(agentId) ?? account.reasoning_effort;
+  }
   function syncSidebarSleeping() {
-    window.zivoraDesktop?.sync(watched, insertDraft);
+    mountTools();
+    for(const item of document.querySelectorAll('[role=menuitem]')){
+      if(/^获取\s*iOS\s*应用$/.test(item.textContent.trim())) item.hidden=true;
+    }
+    if(preview) syncOutputs(preview.panel);
+    if(preview && (!preview.button.isConnected || preview.agentId!==(watched?.agentId ?? selectedAgentId))) closePreview();
+    syncSteps();
     syncRevisions();
     syncCollection();
-    const mode = tideMode(watched);
-    const face = mode === 'waiting' ? 'waiting' :
-      mode ? (watched.phase === 'thinking' ? 'thinking' : 'working') : watched?.reaction || 'idle';
+    const selected = document.querySelector('[data-agent-id][aria-current="page"]')?.dataset.agentId
+      ?? watched?.agentId ?? selectedAgentId;
+    const active = selected && selected===watched?.agentId ? watched : null;
+    mountEffort(selected);
+    const mode = tideMode(active);
+    const face = mode==='background' ? 'working' : mode==='streaming' ? 'working' :
+      mode || active?.reaction || (active?.listening?'listening':finished.has(selected)?'done':'sleep');
+    const mark = document.querySelector('main.sand-chat .sand-activity-mark');
+    if(mark!==observedMark){
+      markVisibility.disconnect();
+      observedMark=mark;
+      if(mark)markVisibility.observe(mark);
+    }
+    if(mark&&active) oceanMark(mark.querySelector('.sand-grok-bot-mark'),selected,face==='idle'?'active':face);
     syncTide(mode);
     for (const request of watched?.requests.values() ?? []) {
       if (request.type !== 'Takeover' || request.data?.target !== 'browser') continue;
@@ -1036,28 +1445,30 @@
         greeting.className = 'zivora-welcome';
         const friend = document.createElement('i');
         oceanMark(friend, 'ocean', 'idle');
-        greeting.append(friend, '今天，想一起做点什么？');
+        greeting.append(friend);
         chat.append(greeting);
       }
     }
-    const identity = document.querySelector('.sand-chat-header__avatar .sand-agent-avatar');
-    oceanMark(identity, watched?.agentId, face);
+    // A virtualized sidebar row can disappear or be reused while the chat stays open.
+    if (selected && agents.has(selected)) {
+      window.zivoraAgentId = selected;
+      const {pet,style,botId}=seaSpecies(selected);
+      window.zivoraDesktop?.sync(watched, insertDraft, {face,verb:active?.activity?.verb,speciesId:pet,style,botId,live:active?.source?.readyState===EventSource.OPEN});
+    }
     for (const button of document.querySelectorAll('[data-shell-region="sidebar"] button[aria-label], nav button[aria-label], aside button[aria-label]')) {
       const label = (button.getAttribute('aria-label') || '').trim();
       const entry = [...agents.entries()].find(([, v]) => {
         const title = (v.chat?.title ?? v.bot?.name ?? '').trim();
         return title && (label === title || label.startsWith(title + ' ') || label.startsWith(title + ',') || label.startsWith(title + '，') || label.startsWith(title + '·'));
       });
-      const id = entry?.[0];
-      const chat = entry?.[1]?.chat;
-      const isActive = (!!chat?.id && watched?.chatId === chat.id) || button.getAttribute('aria-current') === 'page';
-      if (isActive && id) sleepingAgents.delete(id);
-      const hasUnreadDot = !!button.querySelector('[aria-label*="未读"], [title*="未读"]') || chat?.proactive_unread === true;
-      const isRunning = !!id && watched?.agentId === id && face !== 'idle';
-      const isSleeping = !isActive && !isRunning && ((!!id && sleepingAgents.has(id)) || hasUnreadDot);
-      const mark = button.querySelector('.sand-grok-bot-mark');
+      const id = button.dataset.agentId || entry?.[0];
+      const chat = agents.get(id)?.chat;
       const seaId = button.dataset.agentId || id;
-      oceanMark(mark, seaId, isRunning ? face : isActive ? 'active' : isSleeping ? 'sleep' : 'idle');
+      const state = selected===seaId ? (face==='idle'?'active':face)
+        : chat?.activity==='waiting' ? 'waiting' : chat?.activity==='running' ? 'working' : finished.has(id) ? 'done' : 'sleep';
+      const isSleeping = state==='sleep';
+      const mark = button.querySelector('.sand-grok-bot-mark');
+      oceanMark(mark, seaId, state);
       if (isSleeping) {
         button.setAttribute('data-orca-sleeping', 'true');
         if (mark) {
@@ -1074,15 +1485,17 @@
     }
   }
 
+  document.addEventListener('zivora-pet',syncSidebarSleeping);
   let sleepRaf = 0;
   new MutationObserver(() => {
     if (sleepRaf) return;
     sleepRaf = requestAnimationFrame(() => { sleepRaf = 0; syncSidebarSleeping();
-      if (watched?.viewBoundary != null) acknowledgeVisible(watched);
+      if (watched?.viewBoundary != null || finished.has(watched?.agentId)) acknowledgeVisible(watched);
     });
   }).observe(document.documentElement, { childList: true, subtree: true });
 
   function acknowledgeVisible(current) {
+    checkResult(current);
     if (!current?.ready || current !== watched || document.hidden || current.checkFrame) return;
     current.checkFrame = requestAnimationFrame(() => {
       current.checkFrame = null;
@@ -1107,58 +1520,50 @@
   document.addEventListener('scroll', () => acknowledgeVisible(watched), true);
   document.addEventListener('visibilitychange', () => acknowledgeVisible(watched));
 
+  let tailRequest = 0;
   async function watch(agentId, chatId) {
     if (new URLSearchParams(location.search).has('debug')) console.info('[orca] watch', agentId, chatId, 'cached:', watched?.chatId);
     if (watched?.agentId === agentId && watched.chatId === chatId) return watched.initial;
     watched?.cancelInitial?.();
     clearTimeout(watched?.statusTimer);
+    clearTimeout(watched?.seenTimer);
+    clearTimeout(watched?.listenTimer);
     watched?.source?.close();
     const chat = agents.get(agentId)?.chat;
     const current = { agentId, chatId, eventCount: 0, workers: new Map(), messages: new Map(), requests: new Map(), artifacts: [], acknowledged: new Set(),
       viewBoundary: chat?.proactive_unread ? (chat.unread_since || chat.updated_at) * 1000 - 1 : null };
+    selectedAgentId = agentId;
     watched = current;
-    syncTide();
+    document.dispatchEvent(new Event('orca-bot-selected'));
+    if(clickedAgent===agentId)listen(current);
+    else syncSidebarSleeping();
+    clickedAgent=null;
     refreshRoutineSummary(current);
     current.initial = (async () => {
       const result = await json('/api/library?chat_id=' + encodeURIComponent(chatId));
       if (watched !== current) return { entries: [], nextBeforeSeq: null };
-      const source = await openStream(chatId);
-      if (watched !== current) { source.close(); return { entries: [], nextBeforeSeq: null }; }
+      const source = await openStream(chatId, current);
+      if (watched !== current) { source?.close(); return { entries: [], nextBeforeSeq: null }; }
       current.source = source;
       current.artifacts = result.artifacts;
       return new Promise((resolve, reject) => {
         const disconnected = () => {
+          if (watched !== current) return;
+          // EventSource resumes with Last-Event-ID. Only replace a permanently closed stream.
+          if (source.readyState === EventSource.CONNECTING) {
+            if (current.ready) syncSidebarSleeping();
+            return;
+          }
           if (!current.ready) {
             clearTimeout(initialTimer);
-            source.close();
-            if (watched === current) watched = null;
+            watched = null;
             reject(new Error('Orca conversation stream disconnected'));
-          } else if (watched === current) {
-            setActivity(current, 'idle');
-            showFailure(current, 'connection-' + chatId, '连接中断，正在重新连接。');
-            // 指数退避重连；成功后再清掉提示，避免一直卡在“正在重新连接”。
-            const retry = (attempt) => {
-              if (watched !== current) return;
-              if (attempt > 8) {
-                showFailure(current, 'connection-' + chatId, '连接中断，请刷新页面重试。');
-                return;
-              }
-              setTimeout(() => {
-                if (watched !== current) return;
-                watched = null;
-                watch(agentId, chatId).then(() => {
-                  const next = watched;
-                  if (next && next.notice?.id === 'connection-' + chatId) {
-                    next.notice = null;
-                    publishTranscript(next);
-                  }
-                }).catch(() => retry(attempt + 1));
-              }, Math.min(800 * 2 ** attempt, 8000));
-            };
-            retry(0);
+            return;
           }
+          showFailure(current, 'connection-' + chatId, '连接中断，正在重新连接。');
+          resyncStream(current);
         };
-        const initialTimer = setTimeout(disconnected, 15000);
+        const initialTimer = setTimeout(() => { source.close(); disconnected(); }, 15000);
         current.cancelInitial = () => {
           clearTimeout(initialTimer);
           resolve({ entries: [], nextBeforeSeq: null });
@@ -1170,6 +1575,7 @@
             current.notice = null;
             publishTranscript(current);
           }
+          syncSidebarSleeping();
           reconcileActivity(current);
         };
         source.onmessage = event => {
@@ -1185,7 +1591,6 @@
               clearTimeout(initialTimer);
               current.notice = null;
               current.workers.clear();
-              current.lastDetail = null;
               for (const item of data.messages) trackWorker(current, item);
               current.messages = new Map(data.messages.map(item => [item.id, item]));
               restoreWork(current, data);
@@ -1215,8 +1620,7 @@
                 json('/api/library?chat_id=' + encodeURIComponent(current.chatId)).then(({artifacts}) => {
                   if (watched !== current) return;
                   current.artifacts = artifacts;
-                  window.zivoraDesktop?.sync(watched, insertDraft);
-    syncRevisions();
+                  syncRevisions();
                 }).catch(() => {});
               }
               if (data.message.role === 'assistant' && data.message.text) {
@@ -1235,7 +1639,6 @@
                   const text = data.message.tool === 'export_calendar_file' ? '正在整理日历文件' : '正在整理邮件草稿';
                   setActivity(current, 'working', mapActivity('working', 'set_status', { text }));
                 } else if (data.message.status === 'completed' || data.message.error) {
-                  current.lastDetail = null;
                   setActivity(current, 'thinking', mapActivity('thinking'));
                 }
               } else if (data.message.role === 'assistant' && data.message.status === 'in_progress') {
@@ -1266,7 +1669,6 @@
               break;
             case 'turn':
               if (data.state === 'running') {
-                current.lastDetail = null;
                 current.notice = null;
                 current.scheduledTurn = data.source === 'schedule' ? data.turn_id : null;
                 setActivity(current, 'thinking', mapActivity('thinking'));
@@ -1378,7 +1780,9 @@
     },
     resolveAgentCreation: () => ({ kind: 'temporal', scope: 'personal' }),
     async createAgent(args) {
+      const look = window.zivoraDesktop.creationLook();
       const bot = await json('/api/bots', 'POST', profile(args));
+      if(look) window.zivoraDesktop.save(bot.id,look);
       const chat = await json('/api/chats', 'POST', {
         title: bot.name,
         bot_id: bot.id,
@@ -1406,18 +1810,31 @@
       return readTranscript(chat.id, artifacts);
     },
     async openAgentTail(args) {
+      const request = ++tailRequest;
       const agentId = args.id ?? args.agentId;
       const chat = agents.get(agentId)?.chat;
       if (chat) {
         const state = await computerStatus({ agentId });
+        if (request !== tailRequest) return { entries: [], nextBeforeSeq: null };
         publish('forever-box', state);
       }
-      if (!chat) return { entries: [], nextBeforeSeq: null };
+      if (!chat) {
+        watched?.cancelInitial?.();
+        clearTimeout(watched?.statusTimer);
+        watched?.source?.close();
+        selectedAgentId = agentId;
+        watched = null;
+        document.dispatchEvent(new Event('orca-bot-selected'));
+        syncSidebarSleeping();
+        return { entries: [], nextBeforeSeq: null };
+      }
       return watch(agentId, chat.id);
     },
     async sendPrompt(args) {
       const { agentId, clientNonce, prompt } = args;
       if (accepted.has(clientNonce)) return accepted.get(clientNonce);
+      const crop = window.zivoraSelection?.get(agentId);
+      const reasoning_effort = efforts.get(agentId);
       // Reserve the nonce before watch() or chat creation can yield.
       const promise = Promise.resolve().then(async () => {
         const agent = agents.get(agentId);
@@ -1428,9 +1845,19 @@
         await watch(agentId, agent.chat.id);
         const pending = { nonce: clientNonce, text: prompt.trim() };
         pendingSends.set(agent.chat.id, pending);
-        return json(chatPath(agent.chat.id) + '/messages', 'POST', { text: prompt,
-          attachments: (args.attachmentPaths ?? []).map(uploadId).filter(Boolean) })
+        const attachments = (args.attachmentPaths ?? []).map(uploadId).filter(Boolean);
+        if (crop) {
+          const form = new FormData();
+          form.append('file', crop);
+          attachments.push((await json('/api/uploads', 'POST', form)).id);
+        }
+        return json(chatPath(agent.chat.id) + '/messages', 'POST', { text: prompt, attachments, reasoning_effort })
           .then(result => {
+            if (reasoning_effort && efforts.get(agentId) === reasoning_effort) {
+              efforts.delete(agentId);
+              if(watched?.agentId===agentId) mountEffort(agentId);
+            }
+            window.zivoraSelection?.sent(crop);
             const echoEntryId = result.message_id ?? pending.messageId;
             if (echoEntryId) noncesByMessage.set(echoEntryId, clientNonce);
             const current = watched;
@@ -1482,7 +1909,6 @@
               syncTide();
             }
             agents.delete(key);
-            sleepingAgents.delete(key);
           }
           ok = true;
         } catch {
@@ -1549,9 +1975,10 @@
       pendingRequests.delete(requestId);
       return { ok: true };
     },
-    async respondToWidget({ agentId, entryId, value }) {
+    async respondToWidget({ agentId, entryId, value, dismissed = false }) {
       const pending = pendingRequests.get(entryId);
       if (!pending || agents.get(agentId)?.chat?.id !== pending.chatId) return null;
+      if (dismissed && !['AskUser','ScreenSelection','AppAccess'].includes(pending.request.type)) return null;
       if (pending.request.type === 'AskForm') {
         let submitted = value;
         if (typeof submitted === 'string') {
@@ -1587,9 +2014,33 @@
       values = (Array.isArray(values) ? values : [values]).filter(item => typeof item === 'string');
       let answer;
       const card = pending.card ?? pending.request.card;
-      if (card) {
+      if (pending.request.type === 'ScreenSelection') {
+        if (dismissed || ['decline','不分享'].includes(values[0])) {
+          answer = {image_id:''};
+        } else if (['choose','选择画面'].includes(values[0])) {
+          const show = window.zivoraSelection?.respond;
+          if (!show) {toast('请刷新桌面窗口后重试'); return null}
+          show(pending.request.data.reason, async file => {
+            const chatId=pending.chatId;
+            if (watched?.chatId!==chatId || !watched.requests.has(entryId)) throw Error('closed');
+            const form = new FormData();
+            form.append('file', file);
+            await json(chatPath(chatId)+'/requests/'+encodeURIComponent(entryId)+'/selection','POST',form);
+            pendingRequests.delete(entryId);
+            if (watched?.chatId===chatId) {
+              watched.requests.delete(entryId);
+              publishTranscript(watched);
+            }
+          });
+          return null;
+        } else return null;
+      } else if (pending.request.type === 'AppAccess') {
+        if (!dismissed && !['allow','允许本对话','deny','拒绝'].includes(values[0])) return null;
+        answer = {approved: !dismissed && ['allow','允许本对话'].includes(values[0])};
+      } else if (card) {
         const chosen = values[0];
         if (pending.request.type === 'Takeover' && ['open','打开工作电脑'].includes(chosen)) {
+          closePreview();
           selectedHandoff = entryId;
           document.querySelector('button[aria-label="Bot 的电脑"][aria-pressed="false"]')?.click();
           return null;
@@ -1602,7 +2053,12 @@
         const choice = values[0];
         if (!['deny', 'once', 'always'].includes(choice) || (choice === 'always' && !pending.remember)) return null;
         answer = { approved: choice !== 'deny', remember: choice === 'always' };
+      } else if (pending.request.data.steps?.length > 1) {
+        const picks = dismissed ? pending.request.data.steps.map(()=>[]) : choicePicks(pending.request.data.steps, value);
+        if (!picks) return null;
+        answer = {picks};
       } else {
+        if (pending.request.data.multi_select && values.length === 1) values = values[0].split('\n');
         const labels = new Set(pending.request.data.options.map(option => option.label));
         const selected = values.filter(value => labels.has(value));
         answer = { selected: pending.request.data.multi_select ? selected : selected.slice(0, 1),
@@ -1626,6 +2082,146 @@
   // Keep the native file viewer and its source tab. Never load generated code
   // in the host origin or put bearer credentials in an iframe URL.
   const previewFrames = new WeakMap();
+  // Only a server-bound upload may use this host bridge. Ordinary HTML shares
+  // the same opaque-origin sandbox but never acquires an MCP connection.
+  const appFrames = new WeakMap();
+  function appContextText({content=[],structuredContent}={}) {
+    if (!Array.isArray(content) || content.some(block=>block?.type!=='text'||typeof block.text!=='string'))
+      throw Error('当前仅接收文字和结构化数据');
+    if (structuredContent!==undefined && (!structuredContent||typeof structuredContent!=='object'||Array.isArray(structuredContent)))
+      throw Error('结构化数据需要为对象');
+    const chunks=content.map(block=>block.text).filter(text=>text.trim());
+    if (structuredContent && Object.keys(structuredContent).length) chunks.push(JSON.stringify(structuredContent,null,2));
+    const text=chunks.join('\n');
+    if (text.length>4000) throw Error('请将所选内容精简到 4000 字以内');
+    return text;
+  }
+
+  function appQuestion(app,panel) {
+    // The trusted viewer owns both the review and the submit controls. A fresh
+    // update invalidates the reviewed snapshot even when a question is being typed.
+    const box=document.createElement('div');
+    box.className='z-app-selection';
+    box.hidden=true;
+    box.innerHTML='<details><summary>应用提供的内容</summary><pre></pre></details>'+
+      '<form class="orca-edit-page"><label><input type="checkbox">附上选择</label>'+
+      '<input type="text" required maxlength="1500" aria-label="就应用提问" placeholder="结合当前选择问助手…">'+
+      '<span role="status"></span><button aria-label="向助手提问">↑</button></form>';
+    const form=box.querySelector('form'), attach=box.querySelector('[type=checkbox]'), input=box.querySelector('[type=text]');
+    const details=box.querySelector('details'), preview=box.querySelector('pre'), status=box.querySelector('span');
+    const submit=box.querySelector('button');
+    panel.append(box);
+    const cleanup=new MutationObserver(()=>{
+      if (!app.current()) { box.remove(); cleanup.disconnect(); }
+    });
+    cleanup.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['src']});
+    form.onkeydown=e=>{ if(e.key!=='Escape') e.stopPropagation(); };
+    attach.onchange=()=>{ status.textContent=''; if (attach.checked) details.open=true; };
+    app.update=text=>{
+      if (text===preview.textContent) return;
+      const reviewed=attach.checked;
+      attach.checked=false;
+      preview.textContent=text;
+      box.hidden=!text && !input.value;
+      details.hidden=attach.disabled=!text;
+      status.textContent=!text?'已清除':reviewed?'选择已变，请重新核对':'';
+      box.querySelector('summary').textContent=app.name+' · 查看当前选择';
+    };
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      if(!app.current() || !input.value.trim() || submit.disabled) return;
+      if(app.chat_id!==watched?.chatId) {status.textContent='请回原对话提问';return;}
+      const selection=preview.textContent;
+      if (!attach.checked || !selection) {
+        details.open=true; status.textContent='请先核对并勾选'; return;
+      }
+      input.readOnly=submit.disabled=true;
+      status.textContent='提交中';
+      try {
+        await json(chatPath(app.chat_id)+'/messages','POST',{
+          text:input.value.trim(), app_selection:{view_id:app.viewId,selection},
+        });
+        input.value='';
+        attach.checked=false;
+        status.textContent='已提交到对话';
+        if (app.current()) panel.querySelector('button[aria-label="关闭预览"]')?.click();
+      } catch { status.textContent='未能提交，请确认连接并重试'; }
+      finally { input.readOnly=submit.disabled=false; }
+    };
+  }
+
+  window.addEventListener('message', async event => {
+    const app = appFrames.get(event.source);
+    if (!app?.current() || event.origin !== 'null' || event.data?.jsonrpc !== '2.0') return;
+    const {id,method,params={}} = event.data;
+    const send = body => {
+      if (app.current()) event.source.postMessage({jsonrpc:'2.0', ...body}, '*');
+    };
+    const reply = result => send({id,result});
+    const reject = (code,message) => { if (id != null) send({id,error:{code,message}}); };
+    const api = (path,body) => json('/api/mcp-apps/'+encodeURIComponent(app.server_id)+path,'POST',
+      {...body,view_id:app.viewId});
+    try {
+      if (method === 'ping') return reply({});
+      if (method === 'ui/initialize') {
+        app.ready = false;
+        app.update('');
+        app.initializing = true;
+        return reply({
+          protocolVersion:'2026-01-26',hostInfo:{name:'Zivora',version:'1.0'},
+          hostCapabilities:{serverTools:{},serverResources:{},updateModelContext:{text:{},structuredContent:{}}},
+          hostContext:{theme:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light',
+            displayMode:'inline',locale:navigator.language,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone},
+        });
+      }
+      if (method === 'ui/notifications/initialized' && app.initializing) {
+        app.ready = true;
+        app.initializing = false;
+        send({method:'ui/notifications/tool-input',params:{arguments:app.input}});
+        if (app.result) send({method:'ui/notifications/tool-result',params:app.result});
+        return;
+      }
+      if (!app.ready || id == null) return;
+      if (method==='ui/update-model-context') {
+        try { app.update(appContextText(params)); }
+        catch (err) { app.update(''); return reject(-32602,err.message); }
+        return reply({});
+      }
+      if (method === 'tools/list') return reply({tools:app.tools.map(({confirm,...schema})=>schema)});
+      if (method === 'tools/call') {
+        const tool = app.tools.find(t => t.name === params.name);
+        if (!tool || app.pending) return reject(-32602,'工具不可用或有正在处理的请求。');
+        const args = params.arguments ?? {};
+        if (typeof args !== 'object' || Array.isArray(args)) return reject(-32602,'参数格式不正确。');
+        app.pending = true;
+        try {
+          if (tool.confirm && !window.confirm('允许 '+app.name+' 执行 '+tool.name+'？\n本次操作可能更改外部数据。\n\n'+JSON.stringify(args,null,2))) {
+            return reject(-32001,'本次操作已取消。');
+          }
+          return reply(await api('/tools/call',{tool:tool.name,arguments:args,confirmed:tool.confirm}));
+        } finally { app.pending = false; }
+      }
+      if (method === 'resources/read' && params.uri === app.uri) {
+        return reply(await api('/resources/read',{uri:app.uri}));
+      }
+      return reject(-32601,'当前宿主未开放该操作。');
+    } catch { reject(-32603,'调用失败，请检查服务连接和授权。'); }
+  });
+  // A page receives one capability for its own ID, never the account token.
+  const pageFrames = new WeakMap();
+  window.addEventListener('message', async event => {
+    const target = pageFrames.get(event.source);
+    const port = event.ports[0];
+    if (!target?.current() || event.data?.type !== 'zivora-page' || !port) return;
+    const {op, body} = event.data;
+    if (!['read', 'action', 'comment', 'progress', 'revise', 'ask', 'answer'].includes(op)) return;
+    try {
+      const response = await request('/api/pages/' + target.id + (op === 'read' ? '' : '/' + op),
+        op === 'read' ? 'GET' : 'POST', op === 'read' ? undefined : body);
+      if (target.current()) port.postMessage({status:response.status, ...await response.json()});
+    } catch { port.postMessage({status:503}); }
+    finally { port.close(); }
+  });
   async function openWebPreview(frame) {
     const src = frame.getAttribute('src');
     if (previewFrames.get(frame) === src) return;
@@ -1637,6 +2233,8 @@
     frame.setAttribute('sandbox', 'allow-scripts');
     frame.referrerPolicy = 'no-referrer';
     const current = () => frame.isConnected && frame.getAttribute('src') === src;
+    pageFrames.delete(frame.contentWindow);
+    appFrames.delete(frame.contentWindow);
     let ticket = 0;
     async function show(target) {
       const seq = ++ticket;
@@ -1644,14 +2242,30 @@
         const response = await file(target);
         if (!response) throw Error();
         const page = await response.text();
+        if (response.headers.get('X-Zivora-MCP-App') === '1') {
+          const viewId = uploadId(target);
+          const config = await json('/api/mcp-apps/views/' + encodeURIComponent(viewId));
+          if (!current() || seq !== ticket) return;
+          const app={...config,viewId,current};
+          appQuestion(app,panel);
+          appFrames.set(frame.contentWindow,app);
+        }
         if (!current() || seq !== ticket) return;
         frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'">` + page;
       } catch {
         if (current() && seq === ticket) frame.srcdoc = '<body style="color:#999;font:14px system-ui">作品暂时无法打开，请重新打开或下载。';
       }
     }
+    if (/^page_[a-f0-9]+$/.test(id)) {
+      // The trusted shell can open an explicit source link. Its nested app
+      // remains opaque with only allow-scripts and no account capability.
+      frame.setAttribute('sandbox','allow-scripts allow-popups allow-popups-to-escape-sandbox');
+      pageFrames.set(frame.contentWindow, {id, current});
+      await show(path);
+      return;
+    }
     await show(path);
-    if (!current() || !watched) return;
+    if (!current() || !watched || appFrames.has(frame.contentWindow)) return;
     const { artifacts } = await json('/api/library?chat_id=' + encodeURIComponent(watched.chatId));
     if (!current()) return;
     const owner = watched;
@@ -1748,14 +2362,27 @@
   }
 
   async function download(path, name) {
-    const response = await file(path);
-    if (!response) return;
+    const id = uploadId(path);
+    const response = /^page_[a-f0-9]+$/.test(id)
+      ? await request('/api/pages/' + id + '/download') : await file(path);
+    if (!response?.ok) return;
     const link = document.createElement('a');
     link.href = URL.createObjectURL(await response.blob());
     link.download = name ?? fileNames.get(path) ?? '文件';
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }
+
+  document.addEventListener('click', e => {
+    const href = e.target.closest?.('a[href]')?.getAttribute('href');
+    const id = /^\/?api\/uploads\/(up_[\w-]+)$/.exec(href)?.[1];
+    if (!id) return;
+    const path = [...fileNames.keys()].find(path => uploadId(path) === id);
+    if (!path) return;
+    e.preventDefault();
+    e.stopPropagation();
+    download(path);
+  }, true);
 
   let deletingTitle = null;
   let lastClickedBtn = null;
@@ -1827,6 +2454,10 @@
     const botId = agent?.bot?.id;
     const chatId = agent?.chat?.id;
     if (botId) {
+      item('伙伴外观…', () => {
+        closeOrcaMenu();
+        window.zivoraDesktop.edit(seaSpecies(rowId));
+      });
       item('重命名 Bot', async () => {
         closeOrcaMenu();
         const next = window.prompt('新的 Bot 名称', title);
@@ -1943,21 +2574,27 @@
   // 例行任务面板：原版「例行任务」走 GetGrokBotAgentRoutines；这里用 /api/routines 渲染，
   // 入口挂在侧栏底部「连接应用」按钮旁边。
   function renderRoutineSummary() {
-    const summary = watched?.routineSummary;
+    const summary = watched?.routineSummary ?? '例行任务';
     const slot = [...document.querySelectorAll('p')].find(el => el.textContent.startsWith('例行任务是此 Bot'));
     const old = document.getElementById('orca-current-routines');
-    if (old && (!summary || !slot || old.previousElementSibling !== slot)) {
-      if (old.previousElementSibling) old.previousElementSibling.hidden = false;
-      old.remove();
+    if (old && (!summary || !slot || old.parentElement.previousElementSibling !== slot)) {
+      if (old.parentElement.previousElementSibling) old.parentElement.previousElementSibling.hidden = false;
+      old.parentElement.remove();
     }
-    if (!summary || !slot) return;
+    if (!slot) return;
     slot.hidden = true;
     let button = document.getElementById('orca-current-routines');
     if (!button) {
       button = document.createElement('button');
       button.id = 'orca-current-routines';
       button.onclick = () => openRoutineSheet(watched?.chatId);
-      slot.after(button);
+      const group=document.createElement('div');
+      group.className='z-profile-actions';
+      const appearance=document.createElement('button');
+      appearance.textContent='伙伴外观';
+      appearance.onclick=()=>window.zivoraDesktop.edit();
+      group.append(appearance,button);
+      slot.after(group);
     }
     if (button.textContent !== summary) button.textContent = summary;
   }
@@ -1969,7 +2606,7 @@
       const list = rows.filter(r => r.chat_id === current.chatId);
       const active = list.filter(r => r.enabled);
       current.routineSummary = list.length ? (active.length ? active.length + ' 项例行任务运行中' : '例行任务已暂停') +
-        '\n' + (active[0] ?? list[0]).name : '';
+        '\n' + (active[0] ?? list[0]).name : '例行任务';
       renderRoutineSummary();
     } catch { /* The main panel can retry independently. */ }
   }
@@ -2003,7 +2640,39 @@
     close.onclick = () => sheet.close();
     sheet.onclose = () => sheet.remove();
     sheet.onclick = e => { if (e.target === sheet) sheet.close(); };
-    if (!routines.length) add(sheet,'p','在对话里告诉我想持续关注什么。');
+    let events = [], pages = [];
+    try {
+      const [activity, library] = await Promise.all([json('/api/activity'),json('/api/pages')]);
+      events = activity.scheduled.filter(r=>r.kind==='event' && (!chatId || r.chat_id===chatId));
+      pages = library.pages;
+    } catch { add(sheet,'p','事件连接读取失败'); }
+    if (!routines.length && !events.length) add(sheet,'p','暂无例行任务');
+    for (const event of events) {
+      const section=add(sheet,'section','');
+      const top=add(section,'div','','routine-line');
+      add(top,'strong',event.chat_title+' · '+event.event_type);
+      const endpoint='/api/schedules/'+encodeURIComponent(event.id);
+      const toggle=add(top,'button',event.paused?'恢复':'暂停');
+      toggle.onclick=async()=>{
+        try {await json(endpoint+(event.paused?'/resume':'/pause'),'POST');await openRoutineSheet(chatId)}
+        catch {add(section,'p','操作未完成')}
+      };
+      add(section,'p',event.prompt,'routine-meta');
+      const label=add(section,'label','允许事件更新本对话中的记录　');
+      const select=add(label,'select','');
+      select.add(new Option('只读，不修改',''));
+      for (const page of pages.filter(p=>p.chat_id===event.chat_id))
+        select.add(new Option(page.title,page.id));
+      if(event.page_id && !pages.some(p=>p.id===event.page_id))
+        select.add(new Option('已授权的记录',event.page_id));
+      select.value=event.page_id;
+      select.onchange=async()=>{
+        select.disabled=true;
+        try {event.page_id=(await json(endpoint+'/page','PUT',{page_id:select.value})).page_id}
+        catch {select.value=event.page_id;add(section,'p','保存失败，请刷新重试')}
+        finally {select.disabled=false}
+      };
+    }
     for (const routine of routines) {
       const section = add(sheet, 'section', '');
       const top = add(section, 'div', '', 'routine-line');
@@ -2057,14 +2726,22 @@
 
   function mountRoutineButton() {
     renderRoutineSummary();
+    const accountButton=document.querySelector('[data-sidebar-account-pill]');
+    if(accountButton && accountButton.title!=='账户菜单'){
+      accountButton.title='账户菜单';
+      accountButton.removeAttribute('aria-labelledby');
+      accountButton.setAttribute('aria-label','账户菜单');
+    }
     const target = document.querySelector('button[aria-label="连接应用"]');
     if (!target || document.getElementById('orca-routine-button')) return;
     const button = document.createElement('button');
     button.id = 'orca-routine-button';
-    button.textContent = '例行任务';
+    target.title='连接应用';
+    button.title='例行任务';
+    button.innerHTML='<svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8a9 9 0 1 1-.6 6M4 3v5h5M12 7v5l3 2"/></svg>';
     button.setAttribute('aria-label', '例行任务');
     button.className = target.className;
-    Object.assign(button.style, { marginLeft: '6px' });
+
     button.onclick = () => openRoutineSheet();
     target.insertAdjacentElement('afterend', button);
   }
@@ -2123,114 +2800,46 @@
     return { outcome: () => outcome, cause: () => cause, startedAt };
   })();
 
-  // 左下角附加入口统一容器：避免与官方自带的「连接应用」「例行任务」按钮重叠
-  (() => {
-    const ensureDock = () => {
-      let dock = document.getElementById('orca-dock');
-      if (dock) return dock;
-      dock = document.createElement('div');
-      dock.id = 'orca-dock';
-      const menu = document.createElement('details');
-      const toggle = document.createElement('summary');
-      toggle.textContent = '•••';
-      toggle.setAttribute('aria-label', '更多工具');
-      menu.id = 'orca-tools';
-      const style = document.createElement('style');
-      style.textContent = `
-        #orca-tools {position:fixed;top:14px;left:12px;z-index:1000}
-        #orca-tools summary {cursor:pointer;list-style:none;text-align:center;width:32px;line-height:32px;border-radius:50%;background:light-dark(#eee,#242424)}
-        #orca-tools summary::-webkit-details-marker {display:none}
-        #orca-tools #orca-dock {display:grid;gap:4px;margin-top:6px;padding:6px;border-radius:14px;background:light-dark(#fff,#242424);box-shadow:0 4px 24px #0003}
-        #orca-tools #orca-dock a {position:static!important;color:inherit!important;border:none!important;background:transparent!important}
-        #orca-tools #orca-dock a:hover {background:#8883!important}
-        @media(max-width:800px){#orca-tools{left:54px;top:12px}}
-      `;
-      menu.append(toggle, dock);
-      document.addEventListener('click', event => {
-        if (!toggle.contains(event.target)) menu.open = false;
-      });
-      document.head.appendChild(style);
-      document.body.appendChild(menu);
-      return dock;
+  // One disclosure in the sidebar, anchored outside the virtual conversation list.
+  function mountTools() {
+    const header=document.querySelector('.sand-agents-sidebar__header');
+    if(!header || header.querySelector('#orca-tools')) return;
+    const menu=document.createElement('div');
+    menu.id='orca-tools';
+    const toggle=document.createElement('button');
+    toggle.textContent='Zivora';
+    toggle.setAttribute('aria-label','Zivora 菜单');
+    const dock=document.createElement('nav');
+    dock.id='orca-dock';
+    dock.popover='auto';
+    toggle.type='button';
+    toggle.popoverTargetElement=dock;
+    dock.addEventListener('beforetoggle',event=>{
+      if(event.newState==='open'){
+        const rect=toggle.getBoundingClientRect();
+        dock.style.left=Math.max(6,rect.left-5)+'px';
+        dock.style.top=rect.bottom+5+'px';
+      }
+    });
+    dock.addEventListener('click',()=>dock.hidePopover());
+    const add=(label,file,blank=false)=>{
+      const link=document.createElement('a');
+      link.href=new URL(file,document.baseURI).href;
+      link.textContent=label;
+      if(blank){link.target='_blank';link.rel='noopener'}
+      dock.append(link);
+      return link;
     };
-    window.__orcaDock = ensureDock;
-    if (document.body) ensureDock();
-    else document.addEventListener('DOMContentLoaded', ensureDock, { once: true });
-  })();
-
-  // 自研前端原型入口（虚拟滚动 + 扁平消息块 + GFM 渲染，见 ORCA_FRONTEND_SPEC.md）
-  (() => {
-    const mount = () => {
-      if (document.getElementById('orca-proto-entry')) return;
-      const link = document.createElement('a');
-      link.id = 'orca-proto-entry';
-      Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
-        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
-        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
-      link.href = new URL('./chat-proto.html', location.href).href;
-      link.target = '_blank';
-      link.rel = 'noopener';
-      link.textContent = '原型';
-      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
-    };
-    if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  })();
-
-  // 设置入口（汇总电脑状态/用量/通知/团队/插件/画面权限）
-  (() => {
-    const mount = () => {
-      if (document.getElementById('orca-settings-entry')) return;
-      const link = document.createElement('a');
-      link.id = 'orca-settings-entry';
-      Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
-        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
-        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
-      link.href = new URL('./settings.html', document.baseURI).href;
-      link.textContent = '设置';
-      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
-    };
-    if (document.body) mount(); else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  })();
-
-  // 实时画面入口：noVNC 连接到工作电脑（链路见 GROK_VNC_LIVE.md）。
-  (() => {
-    const mount = () => {
-      if (document.getElementById('orca-screen-entry')) return;
-      const link = document.createElement('a');
-      link.id = 'orca-screen-entry';
-      Object.assign(link.style, { padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
-        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
-        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none' });
-      link.href = new URL('./screen.html', location.href).href + '?ws=' + encodeURIComponent(location.origin.replace(/^http/, 'ws').replace(/:(\d+)$/, ':6081'));
-      link.target = '_blank';
-      link.rel = 'noopener';
-      link.textContent = '画面';
-      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
-    };
-    if (document.body) mount();
-    else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  })();
-
-  // 资料库入口：官方渲染器的侧栏不便改，这里在左下角挂一个轻量入口。
-  (() => {
-    const mount = () => {
-      if (document.getElementById('orca-library-entry')) return;
-      const link = document.createElement('a');
-      link.id = 'orca-library-entry';
-      link.href = new URL('./library.html', location.href).href;
-      link.textContent = '资料库';
-      Object.assign(link.style, {
-        position: 'fixed', left: '12px', bottom: '12px', zIndex: '999998',
-        padding: '6px 12px', borderRadius: '8px', fontSize: '12px',
-        color: '#f5f5f5', background: 'rgba(255,255,255,.1)',
-        border: '1px solid rgba(255,255,255,.16)', textDecoration: 'none',
-      });
-      (window.__orcaDock ? window.__orcaDock() : document.body).appendChild(link);
-    };
-    if (document.body) mount();
-    else document.addEventListener('DOMContentLoaded', mount, { once: true });
-  })();
-
+    add('资料库','library.html');
+    const screen=add('实时画面','screen.html',true);
+    const url=new URL(screen.href);
+    url.searchParams.set('ws',location.origin.replace(/^http/,'ws').replace(/:\d+$/,':6081'));
+    screen.href=url.href;
+    add('设置','settings.html');
+    if(new URLSearchParams(location.search).has('debug'))add('原型','chat-proto.html',true);
+    menu.append(toggle,dock);
+    header.prepend(menu);
+  }
   // 主动预热登录：官方渲染器首帧就要账户信息，等业务请求触发 session() 已经太晚。
   // 这里先跑一次（内部有 getSession 缓存，不会重复登录），拿到 token 后写 localStorage。
   session().catch(() => {});
@@ -2284,9 +2893,21 @@
     const button = event.target instanceof Element ? event.target.closest('button') : null;
     const entryId = button?.closest('[data-entry-id]')?.dataset.entryId;
     const pending = pendingRequests.get(entryId);
-    if (!pending || !watched || pending.chatId !== watched.chatId || pending.request.type !== 'AskUser') return;
+    if (!pending || !watched || pending.chatId !== watched.chatId) return;
+    if (['ScreenSelection','AppAccess'].includes(pending.request.type)) {
+      const option=pending.request.widget?.options?.find(o=>o.label===button.textContent.trim());
+      if (!option || pending.submitting) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      pending.submitting=true;
+      rpc.respondToWidget({agentId:watched.agentId,entryId,value:option.value})
+        .catch(()=>toast('请求已变更，请重新打开对话'))
+        .finally(()=>{pending.submitting=false});
+      return;
+    }
+    if (pending.request.type !== 'AskUser') return;
     const data = pending.request.data;
-    if (data?.multi_select || pending.card) return;
+    if (data?.multi_select || data?.steps?.length || pending.card) return;
     const label = button.textContent.trim();
     if (!label || !data?.options?.some(option => option.label === label)) return;
     event.preventDefault();
@@ -2393,6 +3014,15 @@
 
 
   window.orcaRenderer = {
+    async lastScreen(agentId) {
+      const chat=agents.get(agentId)?.chat;
+      if (!chat) return;
+      const response=await request(chatPath(chat.id)+'/last-screen');
+      if (!response.ok) return;
+      return {file:await response.blob(), time:Number(response.headers.get('X-Captured-At'))*1000};
+    },
+    pointAgent: () => document.querySelector('[data-agent-id][aria-current="page"]')?.dataset.agentId ?? watched?.agentId ?? selectedAgentId ?? firstChat?.id,
+    seaSpecies,
     rpc,
     request: json,
     async memoryFacts(agentId) {
@@ -2407,6 +3037,7 @@
       }));
     },
     activeChat: () => watched ? agents.get(watched.agentId)?.chat : null,
+    botId: agentId => agents.get(agentId ?? selectedAgentId)?.bot?.id ?? '',
     subscribe(listener) { push.add(listener); return () => push.delete(listener); },
     getTheme: () => localStorage.getItem(themeKey) ?? 'dark',
     setTheme: preference => localStorage.setItem(themeKey, preference),

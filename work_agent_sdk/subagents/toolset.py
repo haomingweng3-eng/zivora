@@ -150,7 +150,7 @@ class Subagents(Toolset):
             raise ToolError(f"Subagent {kind} does not exist", code="invalid_arguments")
         return preset, preset in self.background, None
 
-    async def _dispatch(self, ctx: Context, args: dict[str, Any]) -> dict[str, Any]:
+    async def _dispatch(self, ctx: Context, args: dict[str, Any], *, read_files: list[str] | None = None) -> dict[str, Any]:
         prompt = str(args.get("prompt") or "").strip()
         if not prompt:
             raise ToolError("prompt can't be empty", code="invalid_arguments")
@@ -162,14 +162,15 @@ class Subagents(Toolset):
                 info
                 for info in await tasks.list()
                 if info.status == "open" and info.task and info.task.mode == "background"
+                and (info.activity != "idle" or info.queued)
             ]
             if len(running) >= self.max_background:
                 raise ToolError(
-                    f"Background subagent limit reached ({self.max_background}); close background subagents you no longer need first",
+                    f"Background subagent limit reached ({self.max_background}); wait for current work to finish",
                     code="too_many",
                 )
 
-        task_id = await tasks.spawn(agent.name, background=background, tools=tools)
+        task_id = await tasks.spawn(agent.name, background=background, tools=tools, read_files=read_files)
         if background:
             await tasks.send(task_id, prompt)
             return {"agent": agent.name, "id": task_id, "status": "running"}

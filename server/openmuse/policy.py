@@ -407,13 +407,29 @@ def simulate(rules: list[dict[str, Any]], tool: str, args: dict[str, Any] | None
     return {"action": action, "rule": rule, "tool": tool, "args": args or {}}
 
 
-ROOT_MODEL_STEPS = 18
+ROOT_MODEL_STEPS = 32
+WORK_MODEL_STEPS = 22
+TOTAL_MODEL_STEPS = 72
 MANUAL_ACTIVE_SECONDS = 240
+DEEP_WORK_SECONDS = {"high": 900, "max": 1800}
 APPROVAL_SECONDS = 30 * 60
 APPROVAL_STEP = "openmuse.approval.v1"
 
 
-async def execution_budget(ctx) -> tuple[float, int, tuple[str, str]]:
+def turn_effort(ctx, default: str) -> str:
+    """Use the durable decision count, including resumed segments, without classifying prompts."""
+    state = app_state()
+    if ctx.turn.source not in ("user", "agent"):
+        return default
+    if selected := ctx.turn.metadata.get("reasoning_effort"):
+        return selected
+    if state.settings.adaptive_thinking and not (ctx.parent_id and os.getenv("OPENMUSE_WORKER_THINKING")):
+        root_turn = ctx.turn.metadata.get("_sdk_root_turn_id") or ctx.turn_id
+        return "high" if state.db.model_steps_used(ctx.root_id, root_turn, ctx.session_id if ctx.parent_id else "") >= 2 else "low"
+    return default
+
+
+async def execution_budget(ctx) -> tuple[float, int, tuple[str, ...]]:
     from work_agent_sdk.schedules.service import ROUTINE_ACTIVE_SECONDS, ROUTINE_MODEL_STEPS, ROUTINE_WALL_SECONDS
 
     turn = ctx.turn
@@ -429,7 +445,11 @@ async def execution_budget(ctx) -> tuple[float, int, tuple[str, str]]:
         info = await ctx.session.info()
         root_turn = info.metadata.get("_sdk_root_turn_id") or ctx.turn_id
     job = app_state().db.delegation_for_chat(ctx.root_id)
-    remaining = (ROUTINE_ACTIVE_SECONDS if scheduled else MANUAL_ACTIVE_SECONDS) - used
+    active_seconds = MANUAL_ACTIVE_SECONDS
+    if not scheduled and app_state().settings.deepseek_flash and ctx.model is app_state().model:
+        effort = turn_effort(ctx, app_state().settings.thinking)
+        active_seconds = DEEP_WORK_SECONDS.get(effort, active_seconds)
+    remaining = (ROUTINE_ACTIVE_SECONDS if scheduled else active_seconds) - used
     if job:
         root_id, root_turn = job["origin"], job["root_turn"]
         remaining = min(remaining, job["deadline"] - now)
@@ -437,6 +457,9 @@ async def execution_budget(ctx) -> tuple[float, int, tuple[str, str]]:
         scheduled_at = metadata.get("scheduled_at") or min((segment["started"] for segment in segments), default=now)
         deadline = metadata.get("deadline", scheduled_at + ROUTINE_WALL_SECONDS)
         remaining = min(remaining, deadline - now)
+    if not scheduled and (job or getattr(ctx, "parent_id", None)):
+        # Children have a local ceiling and a shared pool, leaving the parent its own decisions.
+        return remaining, WORK_MODEL_STEPS, (root_id, root_turn, ctx.session_id)
     return remaining, ROUTINE_MODEL_STEPS if scheduled else ROOT_MODEL_STEPS, (root_id, root_turn)
 
 

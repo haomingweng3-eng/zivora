@@ -272,9 +272,14 @@ class Session:
 
     async def _submission_result(self, worker: SessionWorker, item_id: str, turn_id: str | None) -> TurnResult | None:
         if turn_id is None:
-            if not any(item.id == item_id for item in await worker.queued_items()):
+            if any(item.id == item_id for item in await worker.queued_items()):
+                return None
+            # TurnStarted claims the submission and removes its queue entry atomically.
+            # The claim can land between our first read and the queue check.
+            claimed = await worker.core.store.submission(item_id)
+            turn_id = claimed[1] if claimed else None
+            if turn_id is None:
                 return TurnResult(status="cancelled")
-            return None
         events = await worker.core.store.events(self.id, types={TurnEnded.type})
         event = next((event for event in reversed(events) if isinstance(event, TurnEnded) and event.turn_id == turn_id), None)
         return event.result if event else None
@@ -445,9 +450,10 @@ class Session:
 
     async def history(self, view: str = "raw") -> list[Message]:
         """Return the session history. raw is the visible messages (in start order, with their latest state); model is the view sent to the model."""
-        state = await (await self._worker()).state()
+        worker = await self._worker()
+        state = await worker.state()
         if view == "model":
-            return model_view(state)
+            return model_view(state, tool_history_bytes=worker.model.tool_history_bytes)
         if view != "raw":
             raise ConfigError(f'Invalid view value {view!r}; valid values are "raw" or "model"')
         return [message for message in state.messages if message.id not in state.hidden]

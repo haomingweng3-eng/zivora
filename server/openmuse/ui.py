@@ -114,6 +114,60 @@ def _clip(value: Any, limit: int = MAX_DATA) -> Any:
     return {"truncated": text[:limit]}
 
 
+_STATIC_LABELS: dict[str, str] = {
+    "request_screen_selection": "等你选择画面",
+    "draft_email": "正在起草邮件",
+    "revise_email": "正在修改邮件草稿",
+    "recall_past": "正在查找历史对话记忆",
+    "search_work_log": "正在检索工作记录",
+    "search_hotels": "正在查询酒店信息",
+    "fetch_webpage": "正在读取网页内容",
+    "fetch_url": "正在读取网页内容",
+    "list_persistent_pages": "正在查看持久化页面",
+    "create_interactive_chart": "正在生成交互式图表",
+    "render_data_chart": "正在生成高清数据图表",
+    "create_interactive_map": "正在生成交互式地图",
+    "create_weekly_schedule": "正在排布交互式周日程",
+    "create_budget_planner": "正在生成预算核算视图",
+    "create_project_board": "正在生成项目看板",
+    "create_pptx": "正在生成演示文稿 (PPTX)",
+    "create_xlsx": "正在生成数据表格 (XLSX)",
+    "create_docx": "正在生成正式文档 (DOCX)",
+    "create_pdf": "正在排版生成 PDF 报告",
+    "inspect_zip": "正在检查压缩包内容",
+    "create_zip": "正在打包压缩文件",
+    "learn_skill": "正在记住这个工作套路",
+    "load_workflow_skill": "正在加载已学技能",
+    "scout_automations": "正在扫描可自动化工作流",
+    "create_partner_bot": "正在创建协作伙伴 Bot",
+    "list_remote_mcp_tools": "正在发现远程 MCP 工具",
+    "call_remote_mcp_tool": "正在调用外部 MCP 服务",
+    "fetch_mcp_app_ui": "正在加载 MCP 交互界面",
+    "manage_todos": "正在更新待办清单",
+    "manage_routine": "正在配置定时例行任务",
+    "query_data": "正在核算数据",
+    "export_query_csv": "正在计算并导出表格",
+    "watch_page": "正在设置网页变化监控",
+    "compare_options": "正在整理多维对比方案",
+    "explore_collection": "正在筛选比对候选列表",
+    "save_memory": "正在写入长期记忆",
+    "list_memories": "正在读取长期记忆",
+    "forget_memory": "正在更新长期记忆",
+}
+
+_QUERY_LABELS: dict[str, tuple[str, str]] = {
+    "deep_research": ("topic", "正在深度研究"),
+    "web_search": ("query", "正在联网搜索"),
+    "search_web": ("query", "正在联网搜索"),
+    "search_images": ("query", "正在查找相关图片"),
+    "search_papers": ("query", "正在检索学术论文"),
+    "search_places": ("query", "正在搜索地点信息"),
+    "inspect_github_repo": ("repo", "正在分析 GitHub 仓库"),
+    "upsert_persistent_page": ("title", "正在更新持久化页面"),
+    "create_canvas_page": ("page_title", "正在构建交互画布"),
+}
+
+
 def activity_label(name: str, args: dict[str, Any]) -> str:
     """Only display task metadata. Never use raw tool previews for status."""
     def field(key: str) -> str:
@@ -121,6 +175,16 @@ def activity_label(name: str, args: dict[str, Any]) -> str:
 
     if name == "set_status":
         return " ".join(str(args.get("text") or "").split())[:60]
+    if name.startswith(("mcp__", "plugin__")):
+        return "正在使用 " + name.split("__", 2)[1][:48]
+    if name == "call_dynamic_tool":
+        return "正在使用 " + (field("namespace").partition(":")[2] or field("tool_name"))
+    if name == "manage_mcp_servers":
+        return "正在连接 " + (field("name") or "MCP 服务")
+    if name == "list_persistent_pages":
+        return "正在读取页面"
+    if name == "upsert_persistent_page":
+        return "正在保存页面"
     if name == "export_calendar_file":
         action = "更新" if args.get("revises") else "生成"
         title = field("title")
@@ -136,8 +200,11 @@ def activity_label(name: str, args: dict[str, Any]) -> str:
         return f'正在查{field("city")}{day}的天气'
     if name == "agent" and args.get("agent") == "workspace_worker":
         return "正在工作电脑上处理任务"
-    return {"draft_email": "正在起草邮件", "revise_email": "正在修改邮件草稿",
-            "recall_past": "正在查找之前的对话"}.get(name, "")
+    if name in _QUERY_LABELS:
+        key, prefix = _QUERY_LABELS[name]
+        val = field(key)
+        return f"{prefix}「{val}」" if val else prefix
+    return _STATIC_LABELS.get(name, "")
 
 
 class Converter:
@@ -161,7 +228,8 @@ class Converter:
             for part in message.content:
                 if isinstance(part, MediaPart) and part.kind == "image":
                     match = UPLOAD_PATH.search(part.path or "")
-                    images.append({"id": match.group(1) if match else None, "mime": part.mime})
+                    if match:
+                        images.append({"id": match.group(1), "mime": part.mime})
                 elif isinstance(part, TextPart) and part.text.startswith(FILES_PREFIX):
                     try:
                         files = json.loads(part.text[len(FILES_PREFIX) :])
@@ -222,7 +290,7 @@ class Converter:
             if value is not None:
                 return {**base, "kind": message.kind, "data": _clip(data), "card": _clip(value),
                         "text": message.for_model or str(value.get("summary", ""))}
-            limit = 200000 if message.kind in ("openmuse.richcard", "openmuse.collection", "openmuse.comparison") else MAX_DATA
+            limit = 200000 if message.kind in ("openmuse.richcard", "openmuse.collection", "openmuse.comparison", "openmuse.choice") else MAX_DATA
             return {**base, "kind": message.kind, "data": _clip(message.data, limit), "text": message.for_model or ""}
 
         return None
@@ -289,7 +357,7 @@ class Converter:
 
 
 def request(item: PendingRequest) -> dict[str, Any]:
-    data = _clip(item.data, 8000)
+    data = _clip(item.data, 24000 if item.type == "AskUser" else 8000)
     result = {
         "id": item.id,
         "type": item.type,
@@ -298,6 +366,26 @@ def request(item: PendingRequest) -> dict[str, Any]:
         "call_id": item.call_id,
         "created_at": item.created_at,
     }
+    if item.type == "ScreenSelection":
+        result["widget"] = {
+            "prompt": "分享一张选区继续当前任务？",
+            "helpText": item.data["reason"] + "\n只发送你确认的画面，不会授予控制权。",
+            "options": [{"label": "选择画面", "value": "choose"}, {"label": "不分享", "value": "decline"}],
+            "multiSelect": False, "allowCustom": False,
+        }
+    elif item.type == "AppAccess":
+        tiers = {"view": "只读", "click": "点击与滚动", "full": "点击、输入与拖动"}
+        apps = [f"{a['name']}（{a.get('id') or a.get('exe')}） · {tiers.get(a['tier'], a['tier'])}"
+                for a in item.data.get("apps", [])]
+        if item.data.get("system_keys"):
+            apps.append("允许系统快捷键")
+        detail = "\n".join(apps)
+        result["widget"] = {
+            "prompt": "允许本对话操作这些应用？",
+            "helpText": detail + "\n" + str(item.data.get("reason", ""))[:240],
+            "options": [{"label": "拒绝", "value": "deny"}, {"label": "允许本对话", "value": "allow"}],
+            "multiSelect": False, "allowCustom": False,
+        }
     value = cards.from_request(data if isinstance(data, dict) else {})
     if value is not None:
         result["card"] = value

@@ -75,6 +75,18 @@ class Settings:
     mcp_node: str = "node"
     mcp_fetch_allowed_hosts: list[str] = field(default_factory=list)
     mcp_fetch_allow_private_ips: bool = False
+    adaptive_thinking: bool = False
+
+    @property
+    def flash_effort(self) -> str | None:
+        if not self.deepseek_flash:
+            return None
+        return "auto" if self.adaptive_thinking else self.thinking
+
+    @property
+    def deepseek_flash(self) -> bool:
+        return (self.model_api in ("compatible", "openai") and self.model == "deepseek-flash"
+                and self.compatible_base_url.rstrip("/") in ("https://api.deepseek.com", "https://api.deepseek.com/v1"))
 
     @property
     def downloads_path(self) -> str:
@@ -123,7 +135,7 @@ def load_settings() -> Settings:
     ).strip()
     default_thinking_format = ("enable_thinking" if "dashscope.aliyuncs.com" in compatible_base_url else "thinking_type" if "api.deepseek.com" in compatible_base_url else None)
     thinking_format = (os.environ.get("OPENMUSE_THINKING_FORMAT") or "").strip() or default_thinking_format
-    return Settings(
+    settings = Settings(
         model=os.environ.get("OPENMUSE_MODEL", "qwen3.7-plus"),
         model_api=os.environ.get("OPENMUSE_MODEL_API", "dashscope"),
         dashscope_base_url=os.environ.get("DASHSCOPE_BASE_URL") or None,
@@ -156,3 +168,8 @@ def load_settings() -> Settings:
         mcp_fetch_allowed_hosts=_list("OPENMUSE_MCP_FETCH_ALLOWED_HOSTS", ""),
         mcp_fetch_allow_private_ips=_bool("OPENMUSE_MCP_FETCH_ALLOW_PRIVATE_IPS", False),
     )
+    if settings.deepseek_flash and os.environ.get("ZIVORA_DESKTOP") == "1":
+        from dataclasses import replace
+        level = os.environ.get("ZIVORA_THINKING") or "auto"
+        return replace(settings, thinking="low" if level == "auto" else level, adaptive_thinking=level == "auto")
+    return settings

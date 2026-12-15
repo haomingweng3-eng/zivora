@@ -31,6 +31,7 @@ class _FilesHost:
 
     def __init__(self, workspace: BoundWorkspace) -> None:
         self._workspace = workspace
+        self._read_files = workspace._session.metadata.get("_sdk_read_files")
         self._direct = NodeHost(workspace.node, workspace.style, workspace.paths.transfers)
         self._sandboxed = SandboxHost(workspace)
 
@@ -38,12 +39,23 @@ class _FilesHost:
         return self._direct if isinstance(self._workspace.sandbox, NoSandbox) else self._sandboxed
 
     async def op(self, name: str, **arguments: Any) -> Any:
+        if self._read_files is not None and (name != "stat" or arguments.get("path") not in self._read_files):
+            raise PermissionError("This task can only inspect assigned files")
         return await self._host().op(name, **arguments)
 
-    def read(self, path: str, max_size: int | None) -> AsyncIterator[bytes]:
-        return self._host().read(path, max_size)
+    async def read(self, path: str, max_size: int | None) -> AsyncIterator[bytes]:
+        host = self._host()
+        if self._read_files is not None:
+            # Check here so document, table and image readers share the same restriction.
+            expected = self._read_files.get(path)
+            if not expected or (await host.op("stat", path=path))["real_path"] != expected:
+                raise PermissionError("This file was not assigned to this task or its target changed")
+        async for chunk in host.read(path, max_size):
+            yield chunk
 
     async def write(self, path: str, data: bytes | AsyncIterable[bytes], max_size: int | None) -> dict[str, Any]:
+        if self._read_files is not None:
+            raise PermissionError("This task has read-only file access")
         return await self._host().write(path, data, max_size)
 
 
@@ -288,6 +300,8 @@ class WorkspaceService(Service):
             "online": self.api.nodes.online(config.node, root_id=session.root_id),
             "path": info.style.absolute(config.path, info.home) if info is not None else config.path,
         }
+        if "_sdk_read_files" in session.metadata:
+            return {**facts, "commands": False, "description": "Read-only. Only files assigned to this task are available."}
         if info is not None:
             facts.update(os=info.os, shell=info.shell, commands=info.commands)
         if info is None or info.commands:

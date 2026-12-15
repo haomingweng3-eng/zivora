@@ -265,7 +265,15 @@ class ComputerUse(Toolset):
             lines.append(strings.ACCESS_ALREADY_GRANTED if apps else strings.ACCESS_NOTHING)
             return "\n".join(lines)
 
-        answer = await ctx.wait_for(AppAccess(reason=reason, apps=wanted, system_keys=needs_keys))
+        # Replaying a pending call resolves app names again. Never transfer a
+        # previous approval to a different executable or a broader tier.
+        if len(wanted) > 4 or sum(len(a['name']) + len(a.get('id') or a['exe']) for a in wanted) > 600:
+            raise ToolError("Request fewer apps so every permission can be reviewed.", code="invalid_arguments")
+        access = AppAccess(reason=reason, apps=wanted, system_keys=needs_keys)
+        original = await ctx.step("app_access_request", access.data)
+        if original != access.data():
+            raise ToolError("The requested app or permission changed. Request access again.", code="access_changed")
+        answer = await ctx.wait_for(access)
         if not answer.approved:
             lines.append(strings.ACCESS_DENIED.format(note=f": {answer.note}" if answer.note else ""))
             return "\n".join(lines)

@@ -1,5 +1,7 @@
 # 桌面邮件跟进
 
+本机单用户桌面版也可在相同 OPENMUSE_DATA_DIR 下运行 `python3 scripts/connect_mail.py`。终端会交互读取服务商主机、账号和应用专用密码，先验证 TLS 登录及只读打开 INBOX，再将凭据以仅本人可读的文件存放在 ~/.zivora/mail-credentials/。重启服务生效。删除数据目录下的 mailbox.json 并重启即可解除连接，另需在服务商撤销专用密码。应用内设置可以停止单个线程。
+
 在单用户本机服务启动前设置环境变量。默认关闭。只为指定的本地用户启用，勿用于共享演示服务。
 
 - 设置 ZIVORA_DESKTOP=1 和 ZIVORA_MAIL_USER_ID 为本地账号的数字 ID。

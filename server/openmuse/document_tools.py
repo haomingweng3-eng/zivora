@@ -1,6 +1,7 @@
 """Native workspace document tools, shared by every planner provider."""
 import asyncio
 import csv
+import json
 from io import BytesIO, StringIO
 from pathlib import PurePosixPath
 from typing import Annotated
@@ -66,20 +67,81 @@ def document_text(data: bytes, path: str, page_start: int = 1, page_end: int | N
         if document.element.xpath(".//w:ins | .//w:del"):
             parts.append("[Tracked changes exist; this extraction is not a complete revision review.]")
         return "\n\n".join(parts)
-    if suffix in {".doc", ".ppt", ".pptx", ".xls", ".xlsx", ".odt", ".rtf"}:
+    if suffix == ".xlsx":
+        from openpyxl import load_workbook
+        wb = load_workbook(BytesIO(data), read_only=True, data_only=False, keep_links=False)
+        try:
+            lines = []
+            for sheet in wb:
+                lines.append(f"[Worksheet: {sheet.title}]")
+                for i, row in enumerate(sheet.iter_rows(values_only=True), 1):
+                    if any(value is not None for value in row):
+                        lines.append(f"{i}\t" + json.dumps(row, ensure_ascii=False, default=str))
+            return "\n".join(lines)
+        finally:
+            wb.close()
+    if suffix == ".pptx":
+        from pptx import Presentation
+        lines = []
+        for index, slide in enumerate(Presentation(BytesIO(data)).slides, 1):
+            lines.append(f"[Slide {index}]")
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    lines.append(shape.text)
+                if shape.has_table:
+                    lines.extend(" | ".join(c.text for c in row.cells) for row in shape.table.rows)
+            if slide.has_notes_slide:
+                notes = slide.notes_slide.notes_text_frame
+                if notes and notes.text:
+                    lines.append("[Notes] " + notes.text)
+        return "\n".join(lines)
+    if suffix in {".doc", ".ppt", ".xls", ".odt", ".rtf"}:
         raise ValueError(f"{suffix} is not supported by read_document; provide PDF, DOCX or UTF-8 text.")
     return data.decode("utf-8")
 
 
-@tool(description="Read UTF-8 text, PDF text layers, or DOCX body paragraphs/tables from the workspace. PDF defaults to 20 pages and reports its range; use page_start/page_end to continue. Does not OCR images or read legacy DOC/PPT/XLS.", requires=["workspace"])
+@tool(description="Read workspace text, JSON, PDF, DOCX, XLSX sheets/formulas or PPTX slides/notes. For large tool results use the saved .tool-outputs path and json_pointer, search or offset without calling the external service again. PDF defaults to 20 pages.", requires=["workspace"], annotations={"read_only": True})
 async def read_document(
     ctx,
     path: Annotated[str, Field(description="Relative workspace path")],
     page_start: Annotated[int, Field(ge=1, description="First PDF page (1-based)")] = 1,
     page_end: Annotated[int | None, Field(ge=1, description="Last PDF page; default reads up to 20 pages")] = None,
+    json_pointer: Annotated[str, Field(description="Select an object field or list element by JSON Pointer, e.g. /data/items/0")] = "",
+    search: Annotated[str, Field(description="Find literal text and show context from its first match at or after offset")] = "",
+    offset: Annotated[int, Field(ge=0, description="Character position, starting at zero")] = 0,
+    limit: Annotated[int, Field(ge=1, le=10000)] = 9000,
+    line_numbers: Annotated[bool, Field(description="Include 1-based line numbers in extracted text")] = False,
 ) -> str:
     data = await ctx.workspace.files.read_file(path, MAX_DOCUMENT_BYTES)
-    return await asyncio.to_thread(document_text, data, path, page_start, page_end)
+    text = await asyncio.to_thread(document_text, data, path, page_start, page_end)
+    if json_pointer:
+        if not json_pointer.startswith("/"):
+            raise ToolError("A JSON pointer must start with /.", code="invalid_arguments")
+        try:
+            value = json.loads(text)
+            for token in json_pointer[1:].split("/"):
+                key = token.replace("~1", "/").replace("~0", "~")
+                value = value[int(key)] if isinstance(value, list) and key.isdigit() else value[key]
+            text = json.dumps(value, ensure_ascii=False, indent=2)
+        except (ValueError, TypeError, KeyError, IndexError):
+            raise ToolError("Invalid JSON or missing pointer. Inspect the parent object first.", code="not_found") from None
+    if search:
+        pos = text.find(search, offset)
+        if pos < 0:
+            return f"No match at or after character {offset}."
+        offset = max(offset, pos - min(250, limit // 4))
+    if not (offset or search or json_pointer or line_numbers) and getattr(ctx, "agent", "") != "document_reader":
+        return text
+    end = min(len(text), offset + limit)
+    excerpt = text[offset:end]
+    if line_numbers:
+        first = text.count("\n", 0, offset) + 1
+        excerpt = "\n".join(f"{n}: {line}" for n, line in enumerate(excerpt.splitlines(), first))
+    if not offset and end == len(text):
+        if getattr(ctx, "agent", "") != "document_reader":
+            return excerpt
+        return f"[End of extracted range included · {len(text)} characters · {len(text.splitlines())} lines]\n{excerpt}"
+    return f"[characters {offset}:{end} of {len(text)}]\n{excerpt}"
 
 
 @tool(description="Save a UTF-8 text or Markdown file, verify it, and deliver it to the original conversation. Use save_csv to create a table. Set share=false only for intermediate files. Do not share an already delivered file again.", requires=["workspace"])

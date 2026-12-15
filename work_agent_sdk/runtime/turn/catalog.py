@@ -141,14 +141,14 @@ async def collect(worker: SessionWorker, ctx: RunContext, *, wait_extensions: bo
         deferred = worker.model.tool_search
         cache = worker.sessions.extension_tools
         for toolset in extensions:
-            if not toolset.requires <= resources:
+            if not _allowed(toolset, allowed) or not toolset.requires <= resources:
                 continue
             for tool in await cache.tools(worker.session_id, toolset, ctx, wait=wait_extensions):
                 requires = tool.requires | toolset.requires
                 if requires <= resources:
                     catalog.add(Entry(tool, requires, toolset, deferred=deferred), strict=False)
 
-        if deferred:
+        if deferred and (allowed is None or catalog.deferred()):
             catalog.add(Entry(search_tool(worker), frozenset()), strict=False)
 
     _choose_output(worker, catalog)

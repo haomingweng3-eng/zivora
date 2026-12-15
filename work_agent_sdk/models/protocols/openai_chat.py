@@ -158,7 +158,7 @@ def assistant_message(message: Message, request: ModelRequest, reasoning_in_hist
     item: dict[str, Any] = {"role": "assistant", "content": message.text or None}
     if reasoning_in_history:
         reasoning = message.thinking_text if is_same_model(message, request.model) else ""
-        if reasoning or message.tool_calls:
+        if reasoning or message.tool_calls or request.tools:
             item["reasoning_content"] = reasoning
 
     if message.tool_calls:
@@ -195,16 +195,18 @@ def chat_messages(request: ModelRequest, *, reasoning_in_history: bool = False) 
                 continue
             items.append(item)
         elif message.role == "tool":
-            items.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": message.tool_call_id,
-                    "content": tool_result_text(message),
-                }
-            )
-
+            text = tool_result_text(message)
+            inline = []
             for part in media_with_data(message):
-                tool_media.append(media_or_note(part))
+                if part.kind == "image" and getattr(request.model, "tool_images", False):
+                    inline.append(media_or_note(part))
+                else:
+                    tool_media.append(media_or_note(part))
+            items.append({
+                "role": "tool",
+                "tool_call_id": message.tool_call_id,
+                "content": [{"type": "text", "text": text}, *inline] if inline else text,
+            })
 
     flush_tool_media()
     return items

@@ -42,6 +42,7 @@ class Relay:
         self._delegations = asyncio.Event()
 
     def start(self) -> None:
+        from openmuse import attention
         for chat in self.state.db.all_chats():
             self.seqs[chat.id] = chat.last_seq
             self._chat_users[chat.id] = chat.user_id
@@ -49,6 +50,7 @@ class Relay:
             asyncio.create_task(self._consume(), name="openmuse:relay"),
             asyncio.create_task(self._save_loop(), name="openmuse:seqs"),
             asyncio.create_task(self._recover_delegations(), name="openmuse:delegations"),
+            asyncio.create_task(attention.run(self.state), name="openmuse:attention"),
         ]
 
     async def stop(self) -> None:
@@ -189,6 +191,8 @@ class Relay:
                 "turn_id": event.turn_id,
                 "source": event.source,
                 "schedule_id": event.metadata.get("schedule_id"),
+                "routine_key": event.metadata.get("routine_key"),
+                "watch_evidence": event.metadata.get("watch_evidence", False),
                 "routine_prompt": event.metadata.get("routine_prompt", ""),
                 "external_event": event.metadata.get("external_event"),
                 "started_at": event.ts,
@@ -228,7 +232,11 @@ class Relay:
                 data = message.data or {}
                 text = str(data.get("text") or "").strip()
                 chat_row = db.chat(chat_id)
-                if chat_row is not None and text and data.get("status") == "completed":
+                owner = db.user(user_id)
+                # A reader's report can quote an entire private document. Keep it in this chat.
+                if (data.get("agent") != "document_reader" and chat_row is not None
+                        and not chat_row.hidden and text and data.get("status") == "completed"
+                        and owner and owner.settings.get("memory", True) and owner.settings.get("memory_auto", True)):
                     from openmuse.memory_tools import record_work_log
 
                     # The result event carries its task_id; a newer chat question may be unrelated.
@@ -267,6 +275,9 @@ class Relay:
                 else:
                     error = result.error.message if result.error is not None else None
                     db.end_run(event.turn_id, result.status, result.text, error)
+                    if current and current["source"] == "user" and result.status == "completed" and result.text:
+                        from openmuse.attention import record
+                        record(db, chat_id, event.turn_id, result.text or "")
             self.notify(user_id, "activity")
             self.notify(user_id, "chats")
             self.notify(user_id, "server-feed-changed")
@@ -274,8 +285,13 @@ class Relay:
             source = (current or {}).get("source") or (run["source"] if run and run["turn_id"] == event.turn_id else "")
             if queue_result(self.state, chat_id, result, source=source, schedule_id=(current or {}).get("schedule_id"),
                             task=(current or {}).get("routine_prompt", ""),
+                            watch_evidence=(current or {}).get("watch_evidence", False),
                             external_event=(current or {}).get("external_event")):
                 self.wake_delegations()
+            if result.final and (key := (current or {}).get("routine_key")):
+                from openmuse import routine_result, routines
+                with contextlib.closing(routines._connect(str(self.state.settings.database))) as con:
+                    routine_result.settle(con, self.state, key, result)
             if result.status == "completed" and source == "event":
                 self._tasks[:] = [task for task in self._tasks if not task.done()]
                 self._tasks.append(asyncio.create_task(self._report(chat_id, source, result)))

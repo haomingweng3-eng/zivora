@@ -37,7 +37,23 @@ async def nodes(websocket: WebSocket):
 
 @router.get("/api/device")
 async def get_device(user: User = CurrentUser):
-    return {**device_summary(user), **await device_snapshot(user)}
+    from openmuse import followup
+    info = {**device_summary(user), **await device_snapshot(user)}
+    if info["target"] == "local":
+        info["attention"] = bool(user.settings.get("attention"))
+        info["mail_followup"] = followup.allowed(user)
+        info["threads"] = [dict(row) for row in app_state().db._all(
+            "SELECT t.chat_id,t.ref,t.goal,t.status,t.failures FROM mail_threads t JOIN chats c ON t.chat_id=c.id "
+            "WHERE c.user_id=? AND t.account=? AND c.hidden=0", user.id, followup.account())] if info["mail_followup"] else []
+    return info
+
+
+@router.delete("/api/device/threads/{chat_id}/{ref}")
+async def stop_thread(chat_id: str, ref: str, user: User = CurrentUser):
+    from openmuse.api.common import own_chat
+    own_chat(user, chat_id)
+    app_state().db._run("DELETE FROM mail_threads WHERE chat_id=? AND ref=?", chat_id, ref)
+    return {"ok":True}
 
 
 CODE_TTL = 600
@@ -146,4 +162,6 @@ async def computer_state(user: User = CurrentUser):
         return {"state": "unavailable", "label": "工作电脑尚未配对" if snapshot["connection"] == "unpaired" else "工作电脑离线"}
     if not (snapshot["capabilities"]["browser"] or snapshot["capabilities"]["screen"]):
         return {"state": "unavailable", "label": "工作电脑在线，画面不可用"}
+    if not snapshot["capabilities"]["screen"]:
+        return {"state": "ready", "label": "浏览器已连接，系统桌面操作不可用"}
     return {"state": "ready", "label": "Bot 的电脑已连接"}

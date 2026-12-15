@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import TYPE_CHECKING, Any
@@ -59,6 +60,7 @@ class TaskTree:
         tools: list[str] | None = None,
         parent_call_id: str | None = None,
         root_turn_id: str | None = None,
+        read_files: dict[str, str] | None = None,
     ) -> SessionWorker:
         if parent.record.parent_id is not None:
             raise ConfigError("Child sessions can't create further child sessions")
@@ -73,6 +75,8 @@ class TaskTree:
         config.thinking = None
         if root_turn_id:
             config.metadata["_sdk_root_turn_id"] = root_turn_id
+        if read_files is not None:
+            config.metadata["_sdk_read_files"] = read_files
         return await self.sessions.create(
             name, config, parent_id=parent.session_id, parent_call_id=parent_call_id, root_id=parent.record.root_id
         )
@@ -87,8 +91,8 @@ class TaskTree:
             return
 
         mode = ref.task_mode
-        settled = task_result(ref.id, ref.agent, result)
         if mode == "foreground":
+            settled = task_result(ref.id, ref.agent, result)
             parent = await self.sessions.worker(ref.parent_id)
             await parent.settle(ref.id, settled)
             child = await self.sessions.worker(ref.id)
@@ -100,15 +104,40 @@ class TaskTree:
             if not parent.open:
                 return
 
-            message = CustomMessage(
-                "agent.result",
-                data=settled.model_dump(mode="json"),
-                for_model=json.dumps(settled.for_model(), ensure_ascii=False),
-            )
             child = await self.sessions.worker(ref.id)
-            root_turn_id = child.record.config.metadata.get("_sdk_root_turn_id")
-            await parent.enqueue(QueueItem(session_id=parent.session_id, message=message, source="agent",
-                                           metadata={"_sdk_root_turn_id": root_turn_id} if root_turn_id else {}))
+            await self._deliver_background(parent, child, result)
+
+    async def _deliver_background(self, parent, child, result: TurnResult, *, recovering=False) -> None:
+        turn = (await child.state()).turns[result.turn_id]
+        durable = turn.metadata.get("_sdk_report_back")
+        # Sessions predating durable reports may already have notified the user.
+        if recovering and not durable:
+            return
+        origin = turn.metadata.get("_sdk_root_turn_id") or child.record.config.metadata.get("_sdk_root_turn_id")
+        metadata = {"_sdk_root_turn_id": origin} if origin else {}
+        if effort := turn.metadata.get("reasoning_effort"):
+            metadata["reasoning_effort"] = effort
+        settled = task_result(child.session_id, child.record.agent, result)
+        message = CustomMessage("agent.result", data=settled.model_dump(mode="json"),
+                                for_model=json.dumps(settled.for_model(), ensure_ascii=False))
+        item = QueueItem(session_id=parent.session_id, message=message, source="agent", metadata=metadata)
+        if not durable:
+            await parent.enqueue(item)
+            return
+        # TurnEnded is durable before lifecycle listeners run. A stable submission
+        # closes that gap without re-enqueuing a claimed or cancelled notification.
+        item.id = self.sessions.session(parent.session_id)._submission_id(
+            f"agent.result:{child.session_id}:{result.turn_id}")
+        store = parent.core.store
+        if recovering and await store.submission(item.id):
+            return
+        async with parent.queue_lock:
+            if not parent.open:
+                return
+            await store.enqueue_once(item)
+            await parent.publish_queue()
+        if not recovering:
+            parent.wake()
 
     async def catch_up_after_restart(self) -> None:
         store = self.sessions.core.store
@@ -141,6 +170,10 @@ class TaskTree:
                 child = await self.sessions.worker(child_id)
                 child_state = await child.state()
                 mode = child.record.config.task.mode if child.record.config.task else None
+                if child.open and mode == "background":
+                    for turn in child_state.turns.values():
+                        if turn.result and turn.result.final and turn.metadata.get("_sdk_report_back"):
+                            await self._deliver_background(worker, child, turn.result, recovering=True)
                 if child.open and mode == "foreground" and child_id not in awaited and not child_state.turns:
                     await child.close(outcome="cancelled")
 
@@ -155,18 +188,36 @@ class TaskControlImpl:
         self._scope = scope
         self._tree = worker.sessions.tasks
 
-    async def spawn(self, agent: Agent | str, *, background: bool = False, tools: list[str] | None = None) -> str:
+    async def spawn(self, agent: Agent | str, *, background: bool = False, tools: list[str] | None = None,
+                    read_files: list[str] | None = None) -> str:
         ctx = self._ctx
         scope = require_scope(self._scope, "ctx.tasks.spawn")
         index = scope.spawns
         scope.spawns += 1
 
         async def create() -> str:
+            files = None
+            if read_files is not None:
+                workspace = await ctx.resource("workspace")
+                root = (await workspace.files.stat()).real_path
+                files = {}
+                for path in read_files:
+                    try:
+                        absolute = workspace.resolve(path)
+                        info = await workspace.files.stat(absolute)
+                        expected = workspace.style.join(root, workspace.relative(absolute))
+                        if info.is_dir or info.real_path != expected:
+                            raise PermissionError()
+                    except (OSError, ValueError) as error:
+                        raise ToolError(f"Choose an existing workspace file, not a link or directory: {path}",
+                                        code="invalid_path") from error
+                    files[absolute] = info.real_path
             child = await self._tree.spawn(
                 self._worker,
                 agent,
                 mode="background" if background else "foreground",
                 tools=tools,
+                read_files=files,
                 parent_call_id=ctx.call.id if ctx.call else None,
                 root_turn_id=ctx.turn.metadata.get("_sdk_root_turn_id") or ctx.turn_id if ctx.turn else None,
             )
@@ -205,12 +256,24 @@ class TaskControlImpl:
         count = scope.sends.get(task_id, 0)
         scope.sends[task_id] = count + 1
         child = await self._child_worker(task_id)
+        step = f"work_agent_sdk.send.{task_id}.{count}"
 
         async def send() -> str:
-            item = await self._tree.send_prompt(child, prompt)
+            if child.record.config.task.mode != "background":
+                return (await self._tree.send_prompt(child, prompt)).id
+            # Each follow-up belongs to the current caller, not the first task
+            # ever assigned to this worker. The key survives a tool replay.
+            metadata = {"_sdk_report_back": True,
+                        "_sdk_root_turn_id": ctx.turn.metadata.get("_sdk_root_turn_id") or ctx.turn_id}
+            if effort := ctx.turn.metadata.get("reasoning_effort"):
+                metadata["reasoning_effort"] = effort
+            key = hashlib.sha256(ctx.step_key(step).encode()).hexdigest()
+            item = await self._tree.sessions.session(task_id).send(
+                prompt, source="agent", metadata=metadata, idempotency_key=key
+            ).queued()
             return item.id
 
-        await ctx.step(f"work_agent_sdk.send.{task_id}.{count}", send)
+        await ctx.step(step, send)
 
     async def close(self, task_id: str) -> None:
         child = await self._child_worker(task_id)

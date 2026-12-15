@@ -104,6 +104,7 @@ class Model:
         id: str | None = None,
         input_types: Iterable[str] = ("text", "image"),
         context_window: int = 128_000,
+        tool_history_bytes: int = 0,
         max_output_tokens: int | None = None,
         thinking_levels: Iterable[str] | None = None,
         structured_output: bool = False,
@@ -119,6 +120,7 @@ class Model:
         self.id = id or name
         self.input_types = frozenset(input_types)
         self.context_window = context_window
+        self.tool_history_bytes = tool_history_bytes
         self.max_output_tokens = max_output_tokens
         self.thinking_levels = list(thinking_levels) if thinking_levels is not None else None
         self.structured_output = structured_output

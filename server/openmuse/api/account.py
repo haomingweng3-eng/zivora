@@ -53,7 +53,9 @@ def device_summary(user: User) -> dict:
 
 
 def me(user: User) -> dict:
-    return {"user": user.public(), "settings": user.settings, "device": device_summary(user)}
+    settings = app_state().settings
+    return {"user": user.public(), "settings": user.settings, "device": device_summary(user),
+            "reasoning_effort": settings.flash_effort, "dictation": os.getenv("ZIVORA_DESKTOP") != "1"}
 
 
 @router.post("/auth/register")
@@ -109,6 +111,7 @@ async def get_me(user: User = CurrentUser):
 
 
 class SettingsIn(BaseModel):
+    attention: bool | None = None
     workspace: bool | None = None
     browser: bool | None = None
     computer: bool | None = None
@@ -122,10 +125,13 @@ class SettingsIn(BaseModel):
 
 @router.patch("/me/settings")
 async def update_settings(body: SettingsIn, user: User = CurrentUser):
-    allowed = {*BOOLEAN_SETTINGS, "briefing_quiet_start", "briefing_quiet_end"}
+    allowed = {*BOOLEAN_SETTINGS, "briefing_quiet_start", "briefing_quiet_end", "attention"}
     changes = {key: value for key, value in body.model_dump().items() if key in allowed and value is not None}
     state = app_state()
     updated = state.db.update_settings(user.id, changes)
+    if changes.get("attention") is False:
+        state.db._run("DELETE FROM attention_events WHERE chat_id IN (SELECT id FROM chats WHERE user_id=?)", user.id)
+        state.db._run("DELETE FROM briefings WHERE id LIKE 'attention_%' AND state='queued' AND chat_id IN (SELECT id FROM chats WHERE user_id=?)", user.id)
     if state.relay is not None:
         state.relay.notify(user.id, "device")
     return me(updated)

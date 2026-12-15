@@ -32,26 +32,30 @@
   #computer .tag[data-s=online]{color:#80dfbf;background:#244437}
   #computer .tag[data-s=paused]{color:#f3cf86;background:#493c24}
 </style>
-<link rel="stylesheet" href="./zivora.css"></head>
-<body class="z-panel z-settings">
-<header><h1>设置</h1></header>
+<link rel="stylesheet" href="./zivora.css?v=14"></head>
+<body class="z-panel z-preferences">
+<header><h1><a class="z-back" href="./index.html" aria-label="返回对话" title="返回对话"></a>设置</h1></header>
 <main>
   <section>
-    <div id="device-header"><h2>工作电脑</h2><button type="button" id="device-refresh" disabled>刷新状态</button></div>
+    <div id="device-header"><h2>工作电脑</h2><button type="button" id="device-refresh" disabled>刷新</button></div>
     <div id="computer" class="muted" aria-live="polite">读取中…</div>
   </section>
-  <section><h2>用量</h2><div id="usage" class="muted">读取中…</div></section>
-  <section><h2>通知</h2><div id="notify" class="muted">读取中…</div></section>
-  <section><h2>团队</h2><div id="teams" class="muted">读取中…</div></section>
-  <section><h2>插件</h2><div id="plugins" class="muted">读取中…</div></section>
-  <section><h2>团队 MCP 白名单</h2><div id="allowlist" class="muted">读取中…</div>
+  <details class="pref" id="background"><summary>例行任务 · 连接器权限</summary>
+    <p class="muted">勾选后，伙伴可在后台向该服务发送查询并读取结果。仅允许可信服务。新工具默认关闭，写入操作不可授权。</p>
+    <div id="grants" aria-live="polite"></div>
+  </details>
+  <details class="pref"><summary>用量</summary><div id="usage" class="muted">读取中…</div></details>
+  <details class="pref"><summary>通知</summary><div id="notify" class="muted">读取中…</div></details>
+  <details class="pref"><summary>团队</summary><div id="teams" class="muted">读取中…</div></details>
+  <details class="pref"><summary>插件</summary><div id="plugins" class="muted">读取中…</div></details>
+  <details class="pref"><summary>团队连接权限</summary><div id="allowlist" class="muted">读取中…</div>
     <div style="margin-top:8px;display:flex;gap:8px">
-      <input id="allow-input" placeholder="连接器 slug，如 github" style="flex:1;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:inherit;font:inherit">
+      <input id="allow-input" placeholder="连接器标识" style="flex:1;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:inherit;font:inherit">
       <button id="allow-add" type="button" style="font:inherit;padding:6px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:inherit;cursor:pointer">加入</button>
     </div>
-  </section>
-  <section><h2>当前作用域</h2><div id="scope" class="muted">读取中…</div></section>
-  <section><h2>实时画面</h2><div id="screen" class="muted">读取中…</div></section>
+  </details>
+  <details class="pref"><summary>工作空间</summary><div id="scope" class="muted">读取中…</div></details>
+  <details class="pref"><summary>实时画面</summary><div id="screen" class="muted">读取中…</div></details>
 </main>
 <script>
   let token = sessionStorage.getItem('orca.next.token') || localStorage.getItem('orca.cached.token') || '';
@@ -89,9 +93,38 @@
       deviceBox.append(item);
     };
     line(labels[device.target] || '工作电脑', state[device.connection] || '状态未知', true);
-    const names = {browser:'浏览器', workspace:'工作区', screen:'桌面'};
+    const names = {browser:'浏览器', workspace:'工作区', screen:'桌面', apps:'Mac 单窗口（按任务授权）'};
     const ready = Object.keys(names).filter(k => device.capabilities[k]).map(k => names[k]);
     if (device.connection === 'online') line('已开放', ready.join('、') || '暂无可用能力');
+    if (device.target === 'local') {
+      const choice = document.createElement('input');
+      choice.type='checkbox'; choice.checked=!!device.attention;
+      choice.setAttribute('aria-label','跨任务主动跟进');
+      line('跨任务主动跟进','');
+      deviceBox.lastElementChild.append(choice);
+      const note=document.createElement('p');
+      note.textContent='开启后，同一伙伴近 30 天的新任务摘要会交给当前模型比对，可能产生推理费用。仅在新信息改变原判断时提醒。关闭会清除跟进索引。';
+      note.className='muted';
+      deviceBox.append(note);
+      choice.onchange=async()=>{
+        choice.disabled=true;
+        try {
+          const res=await fetch('/api/me/settings',{method:'PATCH',headers:{...H(),'Content-Type':'application/json'},body:JSON.stringify({attention:choice.checked})});
+          if(!res.ok) throw Error();
+        } catch {choice.checked=!choice.checked;note.textContent='保存失败，请重试。'}
+        finally {choice.disabled=false;}
+      };
+      line('邮件跟进', device.mail_followup?'已配置 · 按邮件线程授权':'未配置 · 需本机邮箱连接');
+      for(const item of device.threads || []) {
+        line(item.goal, item.status==='resolved'?'已解决':item.failures?'暂时无法读取':'跟进中');
+        const stop=document.createElement('button');
+        stop.textContent='停止跟进';
+        stop.onclick=async()=>{
+          if((await fetch('/api/device/threads/'+encodeURIComponent(item.chat_id)+'/'+encodeURIComponent(item.ref),{method:'DELETE',headers:H()})).ok) await refreshDevice();
+        };
+        deviceBox.lastElementChild.append(stop);
+      }
+    }
     const details = document.createElement('details');
     details.open = !!detailOpen;
     const summary = document.createElement('summary'), path = document.createElement('code'), hint = document.createElement('p');
@@ -110,6 +143,48 @@
   }
   (async () => {
     if (!(await ensure())) { document.querySelectorAll('.muted').forEach(e => e.textContent = '需要登录'); return; }
+    const panel = document.getElementById('background');
+    const grants = document.getElementById('grants');
+    async function loadGrants() {
+      const data = await get('/api/mcp/background');
+      grants.textContent = !data ? '读取失败，请重新展开。' : !data.servers.length ? '请先在「连接应用」中添加 MCP 服务。' : '';
+      for (const server of data?.servers || []) {
+        const title = document.createElement('h3');
+        title.textContent = server.name + ' · ' + server.scope;
+        grants.append(title);
+        if (!server.tools.length) grants.append(server.enabled ? '暂无可授权的只读工具' : '连接已停用');
+        for (const name of new Set([...server.tools, ...server.granted])) {
+          const label = document.createElement('label'), input = document.createElement('input');
+          label.className = 'row';
+          input.type = 'checkbox';
+          input.checked = server.granted.includes(name);
+          input.onchange = async () => {
+            const background = server.granted.filter(n => server.tools.includes(n) && n !== name);
+            if (input.checked) background.push(name);
+            grants.inert = true;
+            try {
+              const r = await fetch('/api/mcp/servers/'+encodeURIComponent(server.id), {
+                method:'PATCH', headers:{...H(), 'Content-Type':'application/json'},
+                body: JSON.stringify({background, version:server.version})
+              });
+              if (!r.ok) throw Error();
+              const updated = (await r.json()).server;
+              server.version = updated.updated_at;
+              server.granted = background;
+              if (!server.tools.includes(name)) label.remove();
+            } catch {
+              await loadGrants();
+              grants.prepend('保存失败，请核对当前权限后重试。');
+            } finally { grants.inert = false; }
+          };
+          label.append(name, input);
+          grants.append(label);
+        }
+      }
+    }
+    panel.ontoggle = () => { if (panel.open) loadGrants(); };
+    if (panel.open) loadGrants();
+
     refresh.onclick = refreshDevice;
     void refreshDevice();
     document.addEventListener('visibilitychange', () => {
@@ -118,6 +193,7 @@
     const [u, n, t, p, s] = await Promise.all([
       get('/api/usage'), get('/api/me/notifications'), get('/api/teams'), get('/api/plugins'), get('/api/screen/state'),
     ]);
+    for(const [id,value] of Object.entries({usage:u,notify:n,teams:t,plugins:p,screen:s})) if(!value) document.getElementById(id).textContent='暂时无法读取';
     if (u) {
       const tot = u.totals || {};
       document.getElementById('usage').innerHTML =
@@ -129,18 +205,19 @@
     if (n) document.getElementById('notify').innerHTML =
       row('提示音', n.sound) + row('静音 Bot', (n.muted_bots || []).length ? n.muted_bots.join('、') : '无') + row('桌面通知', n.desktop ? '开' : '关');
     if (t) document.getElementById('teams').innerHTML =
-      (t.teams || []).length ? t.teams.map(x => row(x.name, `${x.my_role} · ${x.members} 人`)).join('') : row('团队', '还没有');
+      (t.teams || []).length ? t.teams.map(x => row(x.name, `${x.my_role} · ${x.members} 人`)).join('') : row('团队', '暂无');
     if (p) document.getElementById('plugins').innerHTML =
-      (p.plugins || []).length ? p.plugins.map(x => row(x.name, x.published ? '已发布' : '未发布')).join('') : row('插件', '还没有');
+      (p.plugins || []).length ? p.plugins.map(x => row(x.name, x.published ? '已发布' : '未发布')).join('') : row('插件', '暂无');
     // 团队白名单
     const team = (t && t.teams && t.teams[0]) || null;
+    document.getElementById('allowlist').closest('details').hidden=!team;
     if (team) {
       const al = await get(`/api/teams/${team.id}/allowlist`);
       const box = document.getElementById('allowlist');
       const list = (al && al.allowed) || [];
       box.innerHTML = list.length
         ? list.map(x => `<div class="row"><span class="k">${x}</span><span class="v">已允许</span></div>`).join('')
-        : '（白名单为空，所有连接器都不可用）';
+        : '尚未允许任何连接器';
       document.getElementById('allow-add').onclick = async () => {
         const input = document.getElementById('allow-input');
         const slug = input.value.trim();
@@ -150,10 +227,10 @@
         location.reload();
       };
     }
-    // 当前作用域（个人/团队切换）
+    // 工作空间（个人/团队切换）
     const scopeBox = document.getElementById('scope');
     const scopeState = n?.scope || 'personal';
-    scopeBox.innerHTML = `<div class="row"><span class="k">当前</span><span class="v">${scopeState}</span></div>`;
+    scopeBox.innerHTML = `<div class="row"><span class="k">当前</span><span class="v">${scopeState==='personal'?'个人':scopeState}</span></div>`;
     if (team) {
       const btn = document.createElement('button');
       btn.textContent = scopeState === 'personal' ? `切到 ${team.name}` : '切回个人';

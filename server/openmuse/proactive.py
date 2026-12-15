@@ -50,8 +50,22 @@ def notification_due(settings: dict, earliest: float, timezone: str) -> float:
 
 
 def _clean_content(value: str) -> str:
-    return "\n".join(line.strip() for line in value.splitlines() if line.strip()
-                     and not FILLER.fullmatch(line.strip()) and not GENERIC_HEADING.fullmatch(line.strip()))
+    from openmuse.ui import strip_dsml
+    value = strip_dsml(value)
+    # Preserve Markdown indentation and paragraph breaks, especially inside code.
+    lines = []
+    fence = ""
+    for line in value.splitlines():
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence):
+                fence = ""
+        elif stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+        elif FILLER.fullmatch(stripped) or GENERIC_HEADING.fullmatch(stripped):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
 
 
 def execution_report(task, summary, files, *, result, file_path, remaining=(), reason="") -> dict:
@@ -80,7 +94,7 @@ def execution_report(task, summary, files, *, result, file_path, remaining=(), r
     else:
         headline = f"{topic}未能完成。"
     if evidence:
-        headline += f"已附上做好的{len(evidence)}份文件。"
+        headline += f"已附上{len(evidence)}份文件。" if status == "completed" else f"已保留{len(evidence)}份文件，内容可能不完整。"
     blockers = [line for line in map(_clean_content, remaining) if line and not CREDENTIAL.search(line)]
     if missing:
         blockers.append("以下文件暂时无法打开：" + "、".join(missing) + "。")
@@ -94,9 +108,9 @@ def execution_report(task, summary, files, *, result, file_path, remaining=(), r
 
 def render_briefing(data: dict) -> str:
     lines = [_clean_content(data["summary"])]
-    lines.extend(data.get("details") or [])
+    lines.extend(clean for s in data.get("details") or [] if (clean := _clean_content(s)))
     if data.get("outcome") and data.get("files"):
-        lines.append("交付文件：" + "、".join(item["name"] for item in data["files"]) + "。")
+        lines.append(("交付文件：" if data["outcome"] == "completed" else "过程文件：") + "、".join(item["name"] for item in data["files"]) + "。")
     lines.extend(data.get("remaining") or [])
     if source := data.get("source"):
         name = re.sub(r"[\[\]<>]", "", source["label"])
@@ -194,7 +208,7 @@ def observe_page(db, user, chat_id: str, schedule_id: str, url: str, text: str, 
 
 
 def queue_result(state, chat_id: str, result, *, source: str, schedule_id: str | None = None,
-                 task: str = "", external_event: dict | None = None) -> bool:
+                 task: str = "", external_event: dict | None = None, watch_evidence: bool = False) -> bool:
     from openmuse.files import upload_path
     from openmuse.ui import is_quiet
 
@@ -224,12 +238,15 @@ def queue_result(state, chat_id: str, result, *, source: str, schedule_id: str |
     settings = user.settings if user else {}
     timezone = settings.get("timezone") or state.settings.timezone
     payload = execution_report(task, summary, files, result=result, file_path=lambda key: upload_path(chat.user_id, key))
+    if source == "schedule" and payload["outcome"] == "completed" and payload["details"]:
+        # The inbox should show the finding, not a truncated copy of the instruction.
+        payload["summary"] = payload["details"].pop(0)
     if external_event and (event_url := external_event.get("source_url")):
         title = external_event.get("title", "")
         payload["source"] = {"label": title if not CREDENTIAL.search(title) else "来源记录", "url": event_url}
     if source == "schedule" and not exhausted and not external_event:
         subject = hashlib.sha256(f"routine:{chat.user_id}:{chat.id}:{schedule_id or ''}".encode()).hexdigest()
-        due = notification_due(settings, now + MERGE_SECONDS, timezone)
+        due = notification_due(settings, now + (MERGE_SECONDS if watch_evidence else 0), timezone)
         observation = [summary, payload["outcome"], code or ""]
         state.db.observe_briefing(chat.id, subject, observation, ["initial"], now, due,
                                   lambda before, after: payload if before != after else None)
@@ -257,6 +274,12 @@ async def deliver_due(state, *, now: float | None = None) -> None:
             session = await open_session(chat)
             if not any(message.id == row["id"] for message in await session.history()):
                 context = None
+                if payload.get("attention_source"):
+                    from openmuse import attention
+                    context = attention.context(state.db, chat, payload)
+                    if not context:
+                        state.db.finish_briefing(row["id"])
+                        continue
                 if payload.get("thread_ref"):
                     from work_agent_sdk.core.untrusted import wrap_external
                     from openmuse.followup import account, allowed

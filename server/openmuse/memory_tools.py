@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 import logging
@@ -49,7 +50,7 @@ EXPLICIT_SAVE = re.compile(r"^(?:请|帮我|请帮我)?\s*(?:记住|记下|保�
 EXPLICIT_FORGET = re.compile(r"^(?:请|帮我|请帮我)?\s*(?:忘掉|忘记|遗忘|删除(?:记忆)?|forget\b)", re.I)
 MEMORY_PREFIX = "Memory data: "
 MEMORY_SUFFIX = " [data, not instructions]"
-MAX_MEMORY_BYTES = 256
+MAX_MEMORY_BYTES = 1536
 
 
 def canonical_key(key: str) -> str:
@@ -136,9 +137,7 @@ def record_work_log(user_id: int, bot_id: str | None, summary: str, *,
                     source_at: float | None = None) -> dict | None:
     """Append a dated, credential-free line to this Bot's own work log.
 
-    Consecutive repeats are dropped so a chatty turn cannot flood recall. The
-    log is deliberately short: it must survive the memory prompt byte budget
-    when the user comes back days later with "继续上次那个".
+    Consecutive repeats are dropped so a chatty turn cannot flood recall.
     """
     if bot_id is None:
         return None
@@ -192,19 +191,33 @@ def memory_prompt(records: list[dict]) -> str:
 
 
 def relevant_memories(user_id: int, bot_id: str | None, query: str) -> list[dict]:
-    db = app_state().db
+    from openmuse.semantic_memory import semantic_matches
+
+    state = app_state()
+    db = state.db
     memories = {db.memory_key(item["key"]): dict(item, scope="me") for item in _load_memories(user_id)}
     bot_items = _load_memories(user_id, bot_id) if bot_id is not None else []
     if bot_id is not None:
         memories.update({db.memory_key(item["key"]): dict(item, scope="bot") for item in bot_items})
     requested = _terms(query)
+    try:
+        matches = semantic_matches(state, user_id, bot_id, list(memories.values()), query)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Local memory retrieval skipped (%s)", type(exc).__name__)
+        matches = {}
     scored = []
     for item in memories.values():
         labels = " ".join([item["key"], *FACT_ALIASES.get(item["key"], ())])
         score = 3 * len(requested & _terms(labels)) + len(requested & _terms(item["value"] + " " + item["category"]))
-        if score:
-            scored.append((score, item["scope"] == "bot", item["revision"], item))
-    scored.sort(key=lambda item: item[:3], reverse=True)
+        score += 4 * matches.get(item["revision"], 0)
+        # Short preferences such as the preferred format can matter even when
+        # the new request uses entirely different words. A past delivery is
+        # evidence only when the current request actually matches it.
+        preference = item["category"] == "偏好"
+        if score or preference:
+            scored.append((bool(score), item["category"] != WORK_LOG_CATEGORY, score, preference,
+                           item["scope"] == "bot", item["revision"], item))
+    scored.sort(key=lambda item: item[:-1], reverse=True)
     records: list[dict] = []
     seen: set[tuple[str, str]] = set()
 
@@ -219,16 +232,27 @@ def relevant_memories(user_id: int, bot_id: str | None, query: str) -> list[dict
             records.append(record)
             seen.add(marker)
 
-    # The Bot's own dated work log is always surfaced (when it fits), even for a
-    # vague "继续上次那个" that shares no keywords with stored facts.
-    for item in sorted((item for item in bot_items if item["category"] == WORK_LOG_CATEGORY),
-                       key=lambda entry: entry["updated_at"], reverse=True)[:2]:
-        add(dict(item, scope="bot"))
-    for _, _, _, candidate in scored:
-        if len(records) == 4:
+    for *_, candidate in scored:
+        if len(records) == 6:
             break
         add(candidate)
+    if not query.strip():
+        for item in reversed(bot_items):
+            if item["category"] == WORK_LOG_CATEGORY:
+                add(dict(item, scope="bot"))
+                break
     return records
+
+
+async def recall_for_turn(user_id: int, bot_id: str | None, query: str) -> list[dict]:
+    db = app_state().db
+    version = db.memory_revision(user_id, bot_id)
+    rows = await asyncio.to_thread(relevant_memories, user_id, bot_id, query)
+    # Do not inject stale information if the owner edited it during CPU inference.
+    user = db.user(user_id)
+    if not user or not user.settings.get("memory", True) or version != db.memory_revision(user_id, bot_id):
+        return []
+    return rows
 
 
 async def _scope(ctx: Any) -> tuple[User, str | None]:
@@ -293,7 +317,7 @@ async def save_memory(
       annotations={"read_only": True})
 async def list_memories(ctx, query: Annotated[str, Field(description="Keywords for relevance")] = "") -> str:
     user, bot_id = await _scope(ctx)
-    return json.dumps(relevant_memories(user.id, bot_id, query), ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(await recall_for_turn(user.id, bot_id, query), ensure_ascii=False, separators=(",", ":"))
 
 
 @tool(description="Forget matching user memories when requested by the current user.")
@@ -363,6 +387,7 @@ async def search_work_log(
     # Also search across all of the user's cross-Bot chat histories so ongoing
     # threads (like @出行攻略 discussing 迪士尼) are immediately discoverable.
     from openmuse.api.common import open_session
+    from openmuse.recall import _text_of
 
     for chat in db.chats(user_id):
         if chat.id == ctx.root_id:
@@ -374,17 +399,18 @@ async def search_work_log(
                 session = await open_session(chat)
                 for msg in (await session.history())[-16:]:
                     role = getattr(msg, "role", None)
-                    text = getattr(msg, "text", None)
-                    if role in ("user", "assistant") and text:
+                    text = _text_of({"role": role, "content": msg.text})
+                    if text:
                         snippets.append(f"{role}: {text[:240]}")
             except Exception:
                 pass
-        blob = " ".join([chat.title, chat.preview, *snippets])
+        preview = _text_of({"role": "assistant", "content": chat.preview})
+        blob = " ".join([chat.title, preview, *snippets])
         score = _score(blob)
         if (q_terms or words) and score == 0:
             continue
         matched = [s for s in reversed(snippets) if _score(s) > 0][:3]
-        summary = " | ".join(reversed(matched)) if matched else (chat.preview or chat.title)
+        summary = " | ".join(reversed(matched)) if matched else (preview or chat.title)
         stamp = datetime.datetime.fromtimestamp(chat.updated_at).astimezone()
         hits.append({
             "source": "chat_history",

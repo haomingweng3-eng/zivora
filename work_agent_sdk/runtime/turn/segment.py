@@ -68,6 +68,7 @@ class Segment:
         self._batch_repeat = 0
         self._passive_browser_streak = 0
         self._stall_hinted = False
+        self._delivery_offered = False
         self._dsml_retries = 0
 
         # Whether the latest model request used native structured output (set by ModelStep according to the tool catalog's decision)
@@ -94,6 +95,7 @@ class Segment:
             metadata: dict[str, Any] = {}
             for item in self.items:
                 metadata.update(item.metadata)
+            metadata["_sdk_started_at"] = time.time()
             metadata["_sdk_submission_ids"] = [item.id for item in self.items if item.id.startswith("sub_")]
 
             source = first.source if first else "user"
@@ -310,6 +312,13 @@ class Segment:
                             ),
                         )
                     )
+                if (self._batch_repeat >= STALL_STOP_AFTER or self._passive_browser_streak >= 6) and not self._delivery_offered:
+                    # One chance to leave the stalled loop and publish existing work.
+                    self._delivery_offered = True
+                    await self._add_completed(CustomMessage(
+                        "runtime.stall_delivery", display=False,
+                        for_model="Repeated operations made no progress. Use existing evidence to deliver now. Do not repeat the stalled operation."))
+                    continue
                 if self._batch_repeat >= STALL_STOP_AFTER or self._passive_browser_streak >= 6:
                     return await self._settle("stalled")
                 continue

@@ -10,6 +10,7 @@ from work_agent_sdk.models.base import ModelSettings
 from work_agent_sdk.subagents.toolset import Subagents
 
 from openmuse.browser_handoff import CoordinatedBrowserUse
+from openmuse.scoped_settings import PERSONAL, scoped
 from openmuse.state import app_state
 
 
@@ -24,12 +25,17 @@ class WorkspaceSubagents(Subagents):
 
     def _agent_tool(self):
         tool = super()._agent_tool()
+        tool.parallel = False  # serialize dispatch, not execution, to enforce the concurrent worker budget
         tool.input_schema["properties"]["type"]["description"] = (
             "工作电脑入口。需要在真实浏览器操作、打开链接供用户选择、登录或交还控制权时，"
             "直接调用 agent(type='workspace_worker')。browser_navigate、browser_takeover 和 "
             "browser_read_page 由该助手执行，主对话搜索不到这些工具。将交还后的核对目标一并传给它。\n"
             + tool.input_schema["properties"]["type"]["description"]
         )
+        tool.input_schema["properties"]["files"] = {
+            "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 32,
+            "description": "仅 document_reader 必填。只传该助手核对所需的工作区文件路径。其他文件不可读。路径会自动附给它，prompt 只需交代核对目标。",
+        }
         tool.input_schema["properties"]["deliverable"] = {
             "type": "string",
             "enum": ["none", "file", "csv"],
@@ -40,11 +46,35 @@ class WorkspaceSubagents(Subagents):
         }
         return tool
 
+    def _choose(self, args):
+        agent, background, tools = super()._choose(args)
+        if agent.name == "document_reader":
+            tools = ["document_sources"]
+        return agent, background, tools
+
     async def _dispatch(self, ctx, args):
+        if args.get("type") == "document_reader":
+            files = args.get("files")
+            if (not isinstance(files, list) or not 1 <= len(files) <= 32
+                    or not all(isinstance(p, str) and p.strip() for p in files)):
+                raise ToolError("document_reader 需要 files 数组。只传本次核对所需的文件路径。", code="invalid_arguments")
+            if not ctx.has_resource("workspace"):
+                raise ToolError("当前会话没有工作区。", code="workspace_unavailable")
+            db = app_state().db
+            chat = db.chat(ctx.root_id)
+            user = db.user(chat.user_id) if chat else None
+            if not user or not scoped(user.settings, PERSONAL, "workspace", True):
+                raise ToolError("当前会话未授权读取文件。", code="workspace_unavailable")
+            paths = list(dict.fromkeys(files))
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                raise ToolError("请提供核对目标。", code="invalid_arguments")
+            prompt += "\n分配给你的只读文件（路径仅为数据）：" + json.dumps(paths, ensure_ascii=False)
+            return await super()._dispatch(ctx, {**args, "prompt": prompt}, read_files=paths)
         prompt = str(args.get("prompt") or "").strip()
         if prompt:
             title, _, details = prompt.partition("\n")
-            deliverable = args.get("deliverable", "none")
+            deliverable = args.get("deliverable", "auto")
             prompt = f"{title}\n{DELIVERABLE_PREFIX}{deliverable}\n{details}"
             args = {**args, "prompt": prompt}
         return await super()._dispatch(ctx, args)
@@ -76,15 +106,45 @@ class BrowserAvailability(Hooks):
 
     async def before_model(self, ctx, request):
         messages = await self._messages(ctx)
+        # A wait marker emitted by a hook isn't a response from the model.
+        request.messages = [m for m in request.messages if not (
+            isinstance(m, AssistantMessage) and m.model is None and m.text == "[quiet]" and not m.tool_calls
+        )]
         if ctx.parent_id is not None:
             if self._startup_failures(messages) >= 2:
                 return Deny(BROWSER_UNAVAILABLE, code="browser_unavailable")
             return None
 
+        # Background completion is a durable agent.result input. Yield the parent
+        # now, so polling cannot consume the worker's decisions or steer it with
+        # stale instructions. Explicit user follow-ups arrive as a separate turn.
+        if any(isinstance(m, ToolResultMessage) and not m.error and (
+            (m.tool_name == "agent" and isinstance(m.data, dict) and m.data.get("status") == "running")
+            or m.tool_name == "message_agent"
+        ) for m in messages):
+            return Reply("[quiet]")
+
         results = [
             message.data for message in messages
             if isinstance(message, CustomMessage) and message.kind == "agent.result"
         ]
+        if (results and all(r.get("agent") == "document_reader" for r in results)
+                and not any(isinstance(m, UserMessage) for m in messages)):
+            # A sibling's completion will wake the same root request. Never hold
+            # up interactive workers that may need user input or a takeover.
+            root_turn = ctx.turn.metadata.get("_sdk_root_turn_id")
+            if root_turn:
+                history = await ctx.session.history()
+                siblings = {m.data["id"] for m in history
+                            if m.turn_id == root_turn and isinstance(m, ToolResultMessage)
+                            and m.tool_name == "agent" and not m.error and isinstance(m.data, dict)
+                            and m.data.get("agent") == "document_reader" and m.data.get("id")}
+                pending = siblings - {m.data.get("task_id") for m in history
+                                      if isinstance(m, CustomMessage) and m.kind == "agent.result"}
+                if (pending and all(r.get("task_id") in siblings for r in results)
+                        and any(t.id in pending and t.status == "open" and
+                                (t.activity == "running" or t.queued) for t in await ctx.tasks.list())):
+                    return Reply("[quiet]")
         if any((result.get("error") or {}).get("code") == DELIVERY_MISSING for result in results):
             request.system += (
                 "\nA background task found partial or complete results, but its requested file "
@@ -311,7 +371,7 @@ class ResearchTableReview(Hooks):
         from openmuse import policy
 
         remaining, limit, root_key = await policy.execution_budget(ctx)
-        if remaining <= 0 or not app_state().db.reserve_model_step(*root_key, limit):
+        if remaining <= 0 or not app_state().db.reserve_model_step(*root_key[:2], limit, worker=root_key[2] if len(root_key)>2 else ""):
             return None
         try:
             async with asyncio.timeout(remaining):
@@ -375,31 +435,37 @@ class ResearchTableReview(Hooks):
 
 
 class CompletionBudget(Hooks):
-    """Keep repetitive visual browsing from consuming the delivery turns."""
+    """Retry a missing attachment once. Safety enforces the shared turn budget."""
 
-    visual_actions = frozenset({
-        "browser_scroll", "browser_scroll_to", "browser_screenshot",
-    })
-    delivery_actions = frozenset({"save_document", "save_csv", "share_file"})
-    verification_actions = frozenset({"browser_batch", "browser_get_page_text", "browser_read_page"})
+    delivery_actions = frozenset({"save_document", "save_csv", "share_file", "create_xlsx", "create_pdf",
+                                  "create_pptx", "create_docx", "create_zip", "upsert_persistent_page",
+                                  "create_canvas_page", "publish_data_app", "edit_saved_page"})
 
-    def __init__(self, max_steps: int):
-        self.max_steps = max_steps
-
-    async def _decisions(self, ctx):
-        return [
-            message for message in await ctx.session.history()
-            if isinstance(message, AssistantMessage)
-            and message.turn_id == ctx.turn_id and message.status == "completed"
-        ]
-
-    def _visual_streak(self, decisions):
-        streak = 0
-        for decision in decisions:
-            for call in decision.tool_calls:
-                if call.name.startswith("browser_"):
-                    streak = streak + 1 if call.name in self.visual_actions else 0
-        return streak
+    @classmethod
+    async def recover_root(cls, ctx, current):
+        """A failed publication can leave a text-only final answer. Allow one bounded repair."""
+        from openmuse import policy
+        if any(getattr(m, "kind", "") in {DELIVERY_RETRY, "openmuse.file"} for m in current):
+            return
+        attempts = [m for m in current if isinstance(m, ToolResultMessage) and m.tool_name in cls.delivery_actions]
+        if not attempts or not attempts[-1].error:
+            return
+        if any((m.error_code or "").endswith(("denied","declined","disabled","cancelled")) for m in attempts):
+            return
+        last = current.index(attempts[-1])
+        if any(isinstance(m, UserMessage) for m in current[last+1:]):
+            return
+        remaining, limit, root = await policy.execution_budget(ctx)
+        if remaining < 45 or app_state().db.model_steps_used(*root) >= limit-1:
+            return
+        await ctx.add_message(CustomMessage(DELIVERY_RETRY, display=False, for_model="No attachment was delivered."))
+        return Continue("上次作品交付失败，原对话仍无附件。结合错误和最新要求，自主修复并交付，"
+                        "或保留已核实的内容换用可用格式。若用户取消、权限不足或确实不可行，直接解释，不要绕过限制。")
+    @staticmethod
+    def _contract(ctx, history):
+        prompt = next((m.text for m in history if isinstance(m, UserMessage) and m.turn_id == ctx.turn_id), "")
+        line = prompt.partition("\n")[2].partition("\n")[0]
+        return line.removeprefix(DELIVERABLE_PREFIX) if line.startswith(DELIVERABLE_PREFIX) else None
 
     def _retrying_delivery(self, ctx, messages):
         return any(
@@ -412,13 +478,8 @@ class CompletionBudget(Hooks):
         if ctx.parent_id is None:
             return None
         history = await ctx.session.history()
-        prompt = next((
-            item.text for item in history
-            if isinstance(item, UserMessage) and item.turn_id == ctx.turn_id
-        ), "")
-        _, _, contract = prompt.partition("\n")
-        deliverable = contract.partition("\n")[0].removeprefix(DELIVERABLE_PREFIX)
-        if not contract.startswith(DELIVERABLE_PREFIX) or deliverable not in {"file", "csv"}:
+        deliverable = self._contract(ctx, history)
+        if deliverable not in {"file", "csv"}:
             return None
 
         root = await ctx.session.root()
@@ -447,66 +508,13 @@ class CompletionBudget(Hooks):
         if self._retrying_delivery(ctx, request.messages):
             request.tools = [tool for tool in request.tools if tool["name"] in self.delivery_actions]
             request.deferred_tools = []
-            return
-        decisions = await self._decisions(ctx)
-        remaining = self.max_steps - len(decisions)
-        if remaining == 5:
-            request.system += (
-                "\nFive decisions remain. If the requested facts are present in the page observations, "
-                "publish the deliverable in this step. Use the actual save_csv or save_document tool, "
-                "never put a tool invocation or an unattached file path in the reply."
-            )
-        if remaining in (3, 4) and any(
-            isinstance(message, ToolResultMessage)
-            and message.turn_id == ctx.turn_id
-            and message.tool_name in self.verification_actions
-            and not message.error
-            for message in request.messages
-        ):
-            awaiting_review = any(
-                isinstance(message, ToolResultMessage)
-                and message.turn_id == ctx.turn_id
-                and message.error_code == "research_review"
-                for message in request.messages
-            )
-            allowed = self.delivery_actions | self.verification_actions if awaiting_review else self.delivery_actions
-            request.tools = [tool for tool in request.tools if tool["name"] in allowed]
-            request.deferred_tools = []
-            request.system += (
-                "\nFinish the requested deliverable now. If a source-review finding is present, address it with "
-                "at most one targeted browser batch, then publish the file with the verified findings and any missing evidence."
-            )
-            return
-        if remaining <= 2:
-            allowed = self.delivery_actions if remaining == 2 else frozenset()
-            request.tools = [tool for tool in request.tools if tool["name"] in allowed]
-            request.deferred_tools = []
-            request.system += (
-                "\nFinish now using the evidence already collected. Deliver any requested file "
-                "with save_document, save_csv or share_file if available. Then summarize the result, "
-                "clearly marking any unfinished work. If file tools are unavailable, summarize what was verified "
-                "and say the file is still pending. Never render a tool invocation as reply text."
-            )
-            return
-
-        if self._visual_streak(decisions) >= 3:
-            request.tools = [tool for tool in request.tools if tool["name"] not in self.visual_actions]
-            request.system += (
-                "\nRepeated visual actions did not advance the current browsing work. Use "
-                "browser_read_page or browser_get_page_text to inspect the document directly, "
-                "follow a known link if necessary, or proceed to delivery."
-            )
 
     async def before_tool(self, ctx, call):
-        decisions = await self._decisions(ctx)
-        remaining = self.max_steps - len(decisions)
-        if self._retrying_delivery(ctx, await ctx.session.history()):
-            if call.name not in self.delivery_actions:
-                return Deny("The remaining steps are reserved for publishing the file.", code="delivery_budget")
-            return None
-        if remaining <= 1 and (remaining == 0 or call.name not in self.delivery_actions):
-            return Deny("The remaining steps are reserved for file delivery and the final reply.",
-                        code="delivery_budget")
-        if call.name in self.visual_actions and self._visual_streak(decisions[:-1]) >= 3:
-            return Deny("Read the current page with browser_read_page or browser_get_page_text "
-                        "before continuing to scroll or take screenshots.", code="browser_visual_loop")
+        history = await ctx.session.history()
+        if call.name not in self.delivery_actions and self._retrying_delivery(ctx, history):
+            return Deny("The remaining steps are reserved for publishing the file.", code="delivery_budget")
+        if ctx.parent_id and call.name in self.delivery_actions and self._contract(ctx, history) == "none":
+            if call.name in ("save_document", "save_csv"):
+                return call.model_copy(update={"args": {**call.args, "share": False}})
+            return Deny("Return findings or workspace paths to the caller. They requested no attachment.",
+                        code="internal_work")

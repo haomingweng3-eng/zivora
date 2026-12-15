@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import traceback
 from typing import TYPE_CHECKING, Any
 
@@ -78,7 +80,7 @@ class ToolStep:
         worker = self.worker
         state = await worker.state()
         call = ToolCall(id=call_state.id, name=call_state.name, args=call_state.args, args_error=call_state.args_error)
-        entry = catalog.get(call.name)
+        entry = None if call_state.unavailable else catalog.get(call.name)
         if entry is not None and entry.deferred and call.name not in self.segment.loaded_tools(state):
             entry = None  # Not yet loaded via tool_search
 
@@ -117,12 +119,15 @@ class ToolStep:
         message_id = scope.result_message_id
 
         if entry is None:
+            error = ("This tool is not available for the current decision. Use the evidence already collected "
+                     "or choose a tool in the current list." if scope.state.unavailable
+                     else strings.UNKNOWN_TOOL.format(name=call.name))
             await self._complete_result(
                 ctx,
                 call,
                 None,
                 message_id,
-                ToolResult(error=strings.UNKNOWN_TOOL.format(name=call.name), error_code="unknown_tool"),
+                ToolResult(error=error, error_code="unknown_tool"),
             )
             return "done"
 
@@ -244,15 +249,74 @@ class ToolStep:
         if not content and result.error is None and result.data is not None:
             content = [TextPart(text=json.dumps(result.data, ensure_ascii=False, default=str))]
 
+        compacted: list[Any] = []
+        for part in content:
+            if isinstance(part, TextPart):
+                compacted.append(TextPart(text=await self._offload_large_text(ctx, call, part.text)))
+            else:
+                compacted.append(part)
+
         await self.worker.complete_tool_result(
             message_id,
             status="failed" if result.error else "completed",
-            content=content,
+            content=compacted,
             data=result.data,
             error=result.error,
             error_code=result.error_code,
             loaded_tools=[] if result.error else list(result.loaded_tools),
         )
+
+    async def _offload_large_text(self, ctx: RunContext, call: ToolCall, text: str) -> str:
+        """Dynamic Context Discovery: offload huge tool text to a scratch file and keep head+tail."""
+        limit = int(os.environ.get("WORK_AGENT_MAX_TOOL_TEXT_CHARS", "12000") or 12000)
+        if limit <= 0 or len(text) <= limit:
+            return text
+        width = max(1, limit // 3)
+        note = f"[{call.name}: {len(text)} characters. Partial output, full result unavailable.]"
+        data = text.encode("utf-8")
+        if call.name != "read_document" and ctx.has_resource("workspace") and len(data) <= 20 * 1024 * 1024:
+            try:
+                workspace = await ctx.resource("workspace", wait=False)
+                if workspace:
+                    digest = hashlib.sha256(data).hexdigest()[:24]
+                    path = f".tool-outputs/{ctx.root_id}/{digest}.txt"
+                    await workspace.files.write(path, data)
+                    note = f"[{call.name}: {len(text)} characters. Full result saved to {path}.]"
+                    if text.lstrip().startswith(("{", "[")):
+                        try:
+                            preview = _json_outline(json.loads(text), 3)
+                        except (ValueError, RecursionError):
+                            pass
+                        else:
+                            return note + "\nJSON preview (long values abbreviated):\n" + json.dumps(
+                                preview, ensure_ascii=False
+                            )[:width * 2]
+            except Exception:
+                # A workspace can be disconnected while a remote tool returns.
+                pass
+        if call.name == "read_document":
+            note = f"[{len(text)} characters. Read again with offset, search or json_pointer for other sections.]"
+        return f"{note}\n{text[:width]}\n… {len(text)-2*width} characters omitted …\n{text[-width:]}"
+
+
+def _json_outline(value: Any, depth: int) -> Any:
+    """Keep small fields visible, even after a very long description or array."""
+    if isinstance(value, str):
+        return value if len(value) <= 240 else value[:200] + f"… ({len(value)} characters)"
+    if isinstance(value, dict):
+        if depth == 0:
+            return f"({len(value)} keys)"
+        keys = sorted(value, key=lambda k: isinstance(value[k], (dict, list)))
+        out = {k: _json_outline(value[k], depth - 1) for k in keys[:48]}
+        if len(keys) > 48:
+            out["…"] = f"{len(keys)-48} more fields"
+        return out
+    if isinstance(value, list):
+        if depth == 0:
+            return f"({len(value)} items)"
+        sample = [_json_outline(v, depth - 1) for v in value[:4]]
+        return sample + ([f"… {len(value)-4} more items"] if len(value) > 4 else [])
+    return value
 
 
 def _is_parallel(catalog: Catalog, call: CallState) -> bool:

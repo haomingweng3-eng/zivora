@@ -42,7 +42,8 @@ ANNOTATIONS = ("read_only", "destructive", "open_world", "interactive")
 class TaskControl(Protocol):
     """Interface for operating child sessions; only usable within tool calls."""
 
-    async def spawn(self, agent: Agent | str, *, background: bool = False, tools: list[str] | None = None) -> str: ...
+    async def spawn(self, agent: Agent | str, *, background: bool = False, tools: list[str] | None = None,
+                    read_files: list[str] | None = None) -> str: ...
     async def wait(self, task_id: str, prompt: str) -> TaskResult: ...
     async def send(self, task_id: str, prompt: str) -> None: ...
     async def close(self, task_id: str) -> None: ...
@@ -135,7 +136,10 @@ def _json_result(data: Any) -> ToolResult:
 
 def without_titles(schema: Any) -> Any:
     if isinstance(schema, dict):
-        return {key: without_titles(value) for key, value in schema.items() if key != "title"}
+        # JSON Schema annotations are strings. In a properties map, 'title'
+        # can itself be a required argument with its own schema.
+        return {key: without_titles(value) for key, value in schema.items()
+                if not (key == "title" and isinstance(value, str))}
     if isinstance(schema, list):
         return [without_titles(value) for value in schema]
     return schema

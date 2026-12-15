@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS chats (
     hidden INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS chats_user ON chats (user_id, updated_at);
+CREATE TABLE IF NOT EXISTS attention_events (
+    id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    summary TEXT NOT NULL, at REAL NOT NULL, done INTEGER DEFAULT 0,
+    attempts INTEGER DEFAULT 0, retry REAL DEFAULT 0, closed INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS attention_queue ON attention_events(done,at);
 CREATE TABLE IF NOT EXISTS mail_threads (
     chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
     ref TEXT NOT NULL, account TEXT NOT NULL, root TEXT NOT NULL, goal TEXT NOT NULL,
@@ -88,6 +94,12 @@ CREATE TABLE IF NOT EXISTS uploads (
     mime TEXT NOT NULL,
     size INTEGER NOT NULL,
     created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mcp_app_views (
+    upload_id TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,
+    server_id TEXT NOT NULL,
+    server_version REAL NOT NULL,
+    config TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS runs (
     turn_id TEXT PRIMARY KEY,
@@ -125,6 +137,22 @@ CREATE TABLE IF NOT EXISTS memory_facts (
     revision INTEGER NOT NULL,
     PRIMARY KEY (user_id, scope, key_digest)
 );
+CREATE TABLE IF NOT EXISTS memory_vectors (
+    user_id INTEGER NOT NULL,
+    scope TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (user_id, scope, revision)
+);
+CREATE TRIGGER IF NOT EXISTS memory_replaced AFTER UPDATE OF revision ON memory_facts
+BEGIN
+    DELETE FROM memory_vectors WHERE user_id=OLD.user_id AND scope=OLD.scope AND revision=OLD.revision;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_removed AFTER DELETE ON memory_facts
+BEGIN
+    DELETE FROM memory_vectors WHERE user_id=OLD.user_id AND scope=OLD.scope AND revision=OLD.revision;
+END;
 CREATE TABLE IF NOT EXISTS memory_imports (
     user_id INTEGER NOT NULL,
     scope TEXT NOT NULL,
@@ -228,6 +256,9 @@ CREATE TABLE IF NOT EXISTS routine_skills (
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS routine_skills_user ON routine_skills(user_id, created_at);
+CREATE TABLE IF NOT EXISTS scheduled_page_grants (
+    schedule_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, page_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS model_budget (
     root_id TEXT NOT NULL,
     turn_id TEXT NOT NULL,
@@ -307,7 +338,7 @@ class Chat:
 class Database:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
@@ -438,6 +469,24 @@ class Database:
             "SELECT COALESCE(MAX(revision), 0) FROM memory_facts WHERE user_id = ? AND scope IN ('', ?)",
             user_id, bot_id or "",
         )[0]
+
+    def memory_vectors(self, user_id: int, bot_id: str | None, model: str) -> dict[int, bytes]:
+        # Revisions are allocated across all scopes of one account.
+        return dict(self._all(
+            "SELECT revision,vector FROM memory_vectors WHERE user_id=? AND scope IN ('',?) AND model=?",
+            user_id, bot_id or "", model,
+        ))
+
+    def store_memory_vectors(self, user_id: int, model: str, rows: list[tuple[str, int, bytes]]) -> None:
+        # Inference runs outside the DB lock. A deleted or corrected fact must not be recreated.
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._db.executemany(
+                "INSERT OR REPLACE INTO memory_vectors (user_id,scope,revision,model,vector) "
+                "SELECT user_id,scope,revision,?,? FROM memory_facts "
+                "WHERE user_id=? AND scope=? AND revision=? AND value IS NOT NULL",
+                [(model, data, user_id, scope, revision) for scope, revision, data in rows],
+            )
 
     def memory_imported(self, user_id: int, bot_id: str | None) -> bool:
         return self._one("SELECT 1 FROM memory_imports WHERE user_id = ? AND scope = ?", user_id, bot_id or "") is not None
@@ -742,11 +791,24 @@ class Database:
             self._db.execute("BEGIN IMMEDIATE")
             return self._account_event(user_id, payload)
 
-    def model_steps_used(self, root_id: str, turn_id: str) -> int:
+    def model_steps_used(self, root_id: str, turn_id: str, worker: str = "") -> int:
+        if worker:
+            from openmuse import policy
+            pool = policy.TOTAL_MODEL_STEPS - policy.ROOT_MODEL_STEPS
+            return max(self.model_steps_used(root_id, turn_id + "/" + worker),
+                       policy.WORK_MODEL_STEPS - pool + self.model_steps_used(root_id, turn_id + "/workers"))
         row = self._one("SELECT steps FROM model_budget WHERE root_id=? AND turn_id=?", root_id, turn_id)
         return row["steps"] if row else 0
 
-    def reserve_model_step(self, root_id: str, turn_id: str, limit: int) -> bool:
+    def reserve_model_step(self, root_id: str, turn_id: str, limit: int, *, worker: str = "") -> bool:
+        if worker:
+            from openmuse import policy
+            with self._lock, self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                if self.model_steps_used(root_id, turn_id, worker) >= limit:
+                    return False
+                self.reserve_model_step(root_id, turn_id + "/workers", policy.TOTAL_MODEL_STEPS - policy.ROOT_MODEL_STEPS)
+                return self.reserve_model_step(root_id, turn_id + "/" + worker, limit)
         with self._lock:
             return self._db.execute(
                 "INSERT INTO model_budget VALUES (?, ?, 1) ON CONFLICT(root_id,turn_id) DO UPDATE "
@@ -1095,6 +1157,12 @@ class Database:
             "AND b.user_id=d.user_id WHERE d.origin=? AND d.notify=1 "
             "AND d.state IN ('queued','running','settled') ORDER BY d.rowid", chat_id)]
 
+    def turn_reports(self, chat_id: str, turn_id: str) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT id,state,report IS NOT NULL AND report != 'null' AS report FROM delegations "
+            "WHERE origin=? AND root_turn=? AND notify=1 AND destination=origin", chat_id, turn_id,
+        )
+
     def pending_delegations(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM delegations WHERE state IN ('queued','running','settled') ORDER BY deadline")
 
@@ -1273,6 +1341,10 @@ class Database:
 
     def attach_upload(self, upload_id: str, chat_id: str) -> None:
         self._run("UPDATE uploads SET chat_id = ? WHERE id = ? AND chat_id IS NULL", chat_id, upload_id)
+
+    def discard_selection(self, user_id: int, chat_id: str, upload_id: str) -> None:
+        self._run("DELETE FROM uploads WHERE id=? AND user_id=? AND chat_id=? AND source_path LIKE 'selection:%'",
+                  upload_id, user_id, chat_id)
 
     def uploads_of_chat(self, chat_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM uploads WHERE chat_id = ?", chat_id)

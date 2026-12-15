@@ -27,6 +27,18 @@ from openmuse.scoped_settings import PERSONAL, scoped
 from openmuse.state import app_state
 
 log = logging.getLogger(__name__)
+
+
+def load_mailbox(settings):
+    if os.getenv("ZIVORA_DESKTOP") != "1" or not settings.local or os.getenv("ZIVORA_MAIL_USER_ID"):
+        return
+    path = settings.data_dir / "mailbox.json"
+    if not path.is_file() or path.stat().st_mode & 0o077 or path.stat().st_uid != os.getuid():
+        return
+    config = json.loads(path.read_text())
+    for k in ("MAIL_USER_ID","IMAP_HOST","IMAP_USER","IMAP_PASSWORD_FILE"):
+        os.environ["ZIVORA_"+k] = str(config[k])
+
 MID = re.compile(r"<[A-Za-z0-9._+%=-]+@[A-Za-z0-9._-]+>")
 
 

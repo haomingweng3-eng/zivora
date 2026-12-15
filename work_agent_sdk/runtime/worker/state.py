@@ -77,6 +77,7 @@ class CallState:
     turn_id: str | None
     index: int
     args_error: str | None = None
+    unavailable: bool = False
     result_id: str | None = None
     steps: dict[str, Any] = field(default_factory=dict)
     requests: list[RequestState] = field(default_factory=list)
@@ -245,6 +246,7 @@ def _register_calls(state: SessionState, message: AssistantMessage) -> None:
                 turn_id=message.turn_id,
                 index=index,
                 args_error=call.args_error,
+                unavailable=call.unavailable,
             )
 
 

@@ -137,6 +137,7 @@ class OpenAICompatible(_OpenAISdkModel):
         *,
         thinking_format: str | None = None,
         reasoning_in_history: bool | None = None,
+        tool_images: bool = False,
         max_tokens_field: str = "max_tokens",
         stream_usage: bool = True,
         **options: Any,
@@ -155,6 +156,7 @@ class OpenAICompatible(_OpenAISdkModel):
         if reasoning_in_history is not None:
             self.reasoning_in_history = reasoning_in_history
 
+        self.tool_images = tool_images
         self.max_tokens_field = max_tokens_field
         self.stream_usage = stream_usage
 

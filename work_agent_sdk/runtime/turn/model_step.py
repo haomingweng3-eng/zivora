@@ -17,9 +17,12 @@ from work_agent_sdk.core.hooks import Deny, Reply
 from work_agent_sdk.core.messages import (
     AssistantMessage,
     CustomMessage,
+    TextPart,
     ToolResultMessage,
     Usage,
+    UserMessage,
 )
+from work_agent_sdk.core.untrusted import wrap_external
 from work_agent_sdk.core.utils import maybe_await, new_id
 from work_agent_sdk.models.base import ModelRequest, ModelSettings
 from work_agent_sdk.models.call import ModelCall
@@ -67,7 +70,7 @@ class ModelStep:
         return ModelRequest(
             model=model,
             system=system.strip(),
-            messages=model_view(state),
+            messages=model_view(state, tool_history_bytes=model.tool_history_bytes),
             tools=tools,
             deferred_tools=deferred,
             thinking=thinking,
@@ -80,6 +83,7 @@ class ModelStep:
         ctx = self.segment.new_context()
         request = await self.build_request(ctx)
         original = request.messages
+        offered = {t["name"] for t in request.tools}
         decision = await self.segment.hooks.before("before_model", ctx, request)
         if isinstance(decision, Deny):
             raise TurnRejected(decision.error_info())
@@ -95,11 +99,24 @@ class ModelStep:
         else:
             if decision.messages is not original:
                 decision.messages = normalize(decision.messages)
+            # View data is visible to the model but never to user-intent hooks.
+            for index, item in enumerate(decision.messages):
+                if isinstance(item, UserMessage) and item.view_context:
+                    data = wrap_external("user-selected-view", item.view_context)
+                    decision.messages[index] = item.model_copy(update={
+                        "content": [*item.content, TextPart(text="\n" + data)], "view_context": None,
+                    })
             if ctx.operation_timeout == 0:
                 raise TurnFailed(ErrorInfo(code="time_budget", message="The task time limit was reached"))
             try:
                 async with asyncio.timeout(ctx.operation_timeout):
                     message = await self._stream(decision, ctx)
+                # A provider can still repeat a historical call after a hook has removed
+                # its schema. Persist the decision with the call so recovery enforces it too.
+                removed = offered.difference(t["name"] for t in decision.tools)
+                for call in message.tool_calls:
+                    if call.name in removed:
+                        call.unavailable = True
             except TimeoutError:
                 raise TurnFailed(ErrorInfo(code="time_budget", message="The model reached the task time limit")) from None
 

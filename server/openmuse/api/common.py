@@ -4,14 +4,26 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
+from pydantic import BaseModel
 from work_agent_sdk import SRT, Session, Workspace
 
 from openmuse.db import Chat, User
 from openmuse.resources import local_srt_binary, session_resources
 from openmuse.state import app_state
+
+
+class TurnOptions(BaseModel):
+    reasoning_effort: Literal["low", "high", "max"] | None = None
+
+    def turn_metadata(self) -> dict:
+        if not self.reasoning_effort:
+            return {}
+        if not app_state().settings.deepseek_flash:
+            raise HTTPException(422, "当前模型不支持此推理档位")
+        return {"reasoning_effort": self.reasoning_effort}
 
 
 def own_chat(user: User, chat_id: str) -> Chat:

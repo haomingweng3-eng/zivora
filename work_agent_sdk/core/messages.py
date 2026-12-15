@@ -90,6 +90,7 @@ class ToolCall(BaseModel):
     signature: str | None = None
     # Why the arguments couldn't be parsed: truncated (output hit the length limit) or invalid (not a JSON object)
     args_error: str | None = None
+    unavailable: bool = False
 
 
 class _AcceptsText(BaseModel):
@@ -152,6 +153,8 @@ class BaseMessage(BaseModel):
 class UserMessage(_AcceptsText, BaseMessage):
     role: Literal["user"] = "user"
     content: list[Part] = Field(default_factory=list)
+    # View data is not user speech. Keep it out of .text, intent checks and cross-chat recall.
+    view_context: str | None = None
 
 
 class AssistantMessage(_AcceptsText, BaseMessage):
