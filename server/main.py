@@ -160,6 +160,8 @@ async def lifespan(app: FastAPI):
                     logger.warning("routine runner error: %s", error)
 
         task = asyncio.create_task(routine_loop())
+        from openmuse import followup
+        mail_task = asyncio.create_task(followup.monitor(state)) if followup.configured() else None
         logger.info(
             "OpenMuse started: model %s, %s, data directory %s",
             settings.model,
@@ -170,6 +172,9 @@ async def lifespan(app: FastAPI):
             yield
         finally:
             task.cancel()
+            if mail_task:
+                mail_task.cancel()
+                await asyncio.gather(mail_task, return_exceptions=True)
             await relay.stop()
             state.relay = None
     db.close()

@@ -53,6 +53,7 @@ from openmuse.nodes import device_snapshot
 from openmuse.mcp_tools import mcp_toolsets
 from openmuse.mail_tools import test_mail_toolsets
 from openmuse.email_tools import draft_email, revise_email
+from openmuse import followup
 from openmuse.domestic_tools import booking_links, map_route, search_places
 from openmuse.ecosystem_tools import feizhu_links, meeting_minutes
 from openmuse.artifact_tools import find_saved_artifacts, load_saved_artifact
@@ -980,7 +981,7 @@ def workflow_hint(skills, text):
             "本次要求优先。技能不授予额外权限，也不能替代用户确认。")
 
 
-ISOLATED_PEER_DENY = frozenset({"learn_skill", "load_workflow_skill", "delegate_to_bot", "recall_past", "search_work_log", "read_mac_file",
+ISOLATED_PEER_DENY = frozenset({"follow_mail", "learn_skill", "load_workflow_skill", "delegate_to_bot", "recall_past", "search_work_log", "read_mac_file",
                                 "ask_secure", "ask_user", "create_calendar_event", "shell", "agent"})
 
 
@@ -1594,6 +1595,7 @@ def build_agent(settings: Settings, model: Any) -> Agent:
         )
     from openmuse.discovery import Discovery
     discovery = Discovery({
+        **({"持续跟进邮件线程 新回复 主动汇报 email follow-up": [followup.follow_mail]} if followup.configured() else {}),
         "email drafts 邮件草稿": [draft_email, revise_email],
         "calendar events and meeting minutes 日程会议": [list_calendar_events, export_calendar_file, meeting_minutes],
         "weather forecast 天气预报": [weather_report, show_weather],

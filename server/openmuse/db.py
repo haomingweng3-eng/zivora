@@ -58,6 +58,13 @@ CREATE TABLE IF NOT EXISTS chats (
     hidden INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS chats_user ON chats (user_id, updated_at);
+CREATE TABLE IF NOT EXISTS mail_threads (
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    ref TEXT NOT NULL, account TEXT NOT NULL, root TEXT NOT NULL, goal TEXT NOT NULL,
+    seen TEXT NOT NULL DEFAULT '[]', progress TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active', failures INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL, PRIMARY KEY(chat_id,ref)
+);
 CREATE TABLE IF NOT EXISTS drafts (
     id TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,

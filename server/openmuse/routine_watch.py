@@ -110,11 +110,9 @@ async def register_followup(ctx, user, message: UserMessage, timezone: str) -> R
     if not FOLLOW_UP.match(text):
         return None
     links = watch_links(text)
-    if not links and re.search(r"这[个条]|刚才|上面", text):
-        history = [item for item in await ctx.session.history() if isinstance(item, UserMessage) and item.id != message.id]
-        links = next((found for item in reversed(history[-8:]) if (found := watch_links(item.text))), [])
     if len(links) != 1:
-        return Reply("把要持续关注的公告链接发给我。你也可以指定看到哪句话才提醒。")
+        # Let the model resolve the subject. It can be a thread, a task or a prior page.
+        return None
     try:
         address = check_url(links[0])
     except ValueError as error:

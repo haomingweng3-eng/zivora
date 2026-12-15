@@ -256,7 +256,17 @@ async def deliver_due(state, *, now: float | None = None) -> None:
             payload = claimed["payload"]
             session = await open_session(chat)
             if not any(message.id == row["id"] for message in await session.history()):
-                await session.add_message(CustomMessage(REPORT, id=row["id"], data=payload))
+                context = None
+                if payload.get("thread_ref"):
+                    from work_agent_sdk.core.untrusted import wrap_external
+                    from openmuse.followup import account, allowed
+                    if (chat.hidden or chat.member_ids or not allowed(state.db.user(chat.user_id))
+                            or not state.db._one("SELECT 1 FROM mail_threads WHERE chat_id=? AND ref=? AND account=?",
+                                                 chat.id, payload["thread_ref"], account())):
+                        state.db.finish_briefing(row["id"])
+                        continue
+                    context = wrap_external("mail", render_briefing(payload))
+                await session.add_message(CustomMessage(REPORT, id=row["id"], data=payload, for_model=context))
             async for event in session.events(live=False):
                 if isinstance(event, MessageCompleted) and event.message.id == row["id"]:
                     state.db.record_inbox(chat.id, row["id"], event.seq, event.message.created_at, plain(payload["summary"]))
